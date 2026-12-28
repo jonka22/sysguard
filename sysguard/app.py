@@ -10,17 +10,18 @@ import psutil
 from PySide6.QtCore import QStandardPaths, QTimer, Qt
 from PySide6.QtGui import QColor, QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
                                QSlider, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from . import autostart
 from . import config as config_module
+from .monitor import Event
 from .store import Store
 from .tables import Table
 from .widgets import ACCENT, CRITICAL, WARN, Chart, Pages, Ring
-from .worker import Worker
+from .worker import ScanWorker, Worker
 
 STYLE = f"""
 QWidget {{ background: #12141f; color: #eef0fa; font-size: 14px; }}
@@ -55,7 +56,8 @@ HELP = """<h3>Что делает SysGuard</h3>
 <b>Новый порт:</b> какая программа его открыла и нужна ли она?<br>
 <b>Подбор пароля:</b> отключи SSH, если он не нужен, или разреши вход только по ключу.</p>
 <h3>Ограничения</h3>
-<p>Это учебный монитор, а не антивирус. Изменения файлов, сделанные, пока он закрыт,
+<p>Раздел «Проверка» ищет вирусы через ClamAV, если он установлен. Чистый результат не даёт
+полной гарантии. Постоянное наблюдение следит за признаками, а вирусы само не ищет. Изменения файлов, сделанные, пока он закрыт,
 он покажет при следующем запуске, а процессы, порты и входы за это время не увидит.
 Часть сведений о чужих процессах доступна только с правами администратора.</p>"""
 
@@ -79,6 +81,7 @@ class Window(QMainWindow):
         self.config = config
         self.store = store
         self.quitting = self.told = False
+        self.scan = None
         self.data = {}
         self.setWindowTitle("SysGuard")
         self.resize(1050, 700)
@@ -94,7 +97,8 @@ class Window(QMainWindow):
         self.pages = Pages()
         self.nav = QButtonGroup(self)
         builders = [("Обзор", self.overview), ("Процессы", self.processes), ("Сеть", self.network),
-                    ("События", self.event_page), ("Настройки", self.settings),
+                    ("События", self.event_page), ("Проверка", self.scan_page),
+                    ("Настройки", self.settings),
                     ("Помощь", self.help_page)]
         for index, (name, builder) in enumerate(builders):
             button = QPushButton(name, checkable=True)
@@ -162,7 +166,7 @@ class Window(QMainWindow):
     def event_page(self, box):
         row = QHBoxLayout()
         self.filter = QComboBox()
-        self.filter.addItems(["Все", "Ресурсы", "Файлы", "Сеть", "Входы"])
+        self.filter.addItems(["Все", "Ресурсы", "Файлы", "Сеть", "Входы", "Проверка"])
         self.filter.currentTextChanged.connect(self.apply_filter)
         clear = QPushButton("Очистить")
         clear.clicked.connect(self.clear_events)
@@ -172,6 +176,94 @@ class Window(QMainWindow):
         self.event_list = QListWidget()
         self.event_list.setWordWrap(True)
         box.addWidget(self.event_list)
+
+    def scan_page(self, box):
+        note = QLabel("Ищет вирусы, подменённые системные файлы, подозрительный автозапуск и слабые "
+                      "настройки. Ничего не удаляет и не меняет.", objectName="muted", wordWrap=True)
+        box.addWidget(note)
+        row = QHBoxLayout()
+        self.scan_scope = QComboBox()
+        self.scan_scope.addItems(["Быстрая, до 5 минут: загрузки, автозапуск, временные папки",
+                                  "Вся домашняя папка (в первый раз долго)", "Выбрать папку…"])
+        self.scan_button = QPushButton("Начать проверку")
+        self.scan_button.clicked.connect(self.toggle_scan)
+        row.addWidget(self.scan_scope, 1)
+        row.addWidget(self.scan_button)
+        box.addLayout(row)
+        self.scan_status = QLabel("Проверка ещё не запускалась", objectName="muted", wordWrap=True)
+        self.scan_status.setMinimumWidth(1)  # длинный путь не должен растягивать окно
+        box.addWidget(self.scan_status)
+        self.scan_list = QListWidget(wordWrap=True, spacing=4)
+        box.addWidget(self.scan_list, 1)
+
+    def scan_targets(self):
+        home = os.path.expanduser("~")
+        if self.scan_scope.currentIndex() == 1:
+            return [home]
+        if self.scan_scope.currentIndex() == 2:
+            folder = QFileDialog.getExistingDirectory(self, "Что проверить?", home)
+            return [folder] if folder else None
+        places = [QStandardPaths.writableLocation(place) for place in
+                  (QStandardPaths.DownloadLocation, QStandardPaths.DesktopLocation)]
+        places = [p for p in places if os.path.normpath(p) != home]  # иначе проверился бы весь дом
+        return places + [os.path.join(home, p) for p in (
+            "bin", ".local/bin", ".config/autostart", ".config/systemd/user")] + [
+            "/tmp", "/var/tmp", "/dev/shm"]
+
+    def toggle_scan(self):
+        if self.scan:
+            self.scan_button.setEnabled(False)
+            self.scan_status.setText("Останавливаю…")
+            self.scan.scanner.cancel()
+            return
+        targets = self.scan_targets()
+        if targets is None:
+            return
+        self.scan_list.clear()
+        self.scan_counts = {"info": 0, "warn": 0, "critical": 0}
+        self.scan_scope.setEnabled(False)
+        self.scan_button.setText("Остановить")
+        self.scan = ScanWorker(targets, self.scan_scope.currentIndex() == 0,
+                               self.store.scan_cache_path)
+        self.scan.progress.connect(self.scan_status.setText)
+        self.scan.found.connect(self.scan_found)
+        self.scan.ended.connect(self.scan_ended)
+        self.scan.start()
+
+    def scan_found(self, finding):
+        self.scan_counts[finding.level] += 1
+        item = QListWidgetItem(f"●  {finding.title}" + (f"\n     {finding.advice}" if finding.advice else ""))
+        item.setForeground(QColor(COLORS[finding.level]))
+        order = ["critical", "warn", "info"]  # самое важное сверху
+        place = sum(self.scan_counts[level] for level in order[:order.index(finding.level) + 1]) - 1
+        self.scan_list.insertItem(place, item)
+        if finding.level != "info":
+            self.record(Event(time.time(), finding.level, "Проверка", finding.title))
+
+    def scan_ended(self, complete):
+        self.scan.wait()
+        remaining = self.scan.scanner.remaining
+        self.scan = None
+        self.scan_scope.setEnabled(True)
+        self.scan_button.setEnabled(True)
+        self.scan_button.setText("Начать проверку")
+        critical, warn = self.scan_counts["critical"], self.scan_counts["warn"]
+        result = (f"Опасных находок: {critical}, предупреждений: {warn}" if critical or warn
+                  else "Ничего подозрительного не найдено")
+        if remaining:
+            result += f". Не успел проверить файлов: {remaining}, запусти ещё раз, чтобы продолжить"
+        self.scan_status.setText(("Проверка завершена. " if complete else "Проверка остановлена. ") + result)
+        if complete and self.config["notify"]:
+            notify(f"Проверка завершена. {result}.")
+
+    def record(self, event):
+        self.store.add_event(event)
+        self.add_event(event)
+
+    def stop_threads(self):
+        if self.scan:
+            self.scan.stop()
+        self.worker.stop()
 
     def settings(self, box):
         for key, title, low, high in (("cpu_limit", "Порог CPU, %", 50, 100),
@@ -380,7 +472,7 @@ def main():
     window.nav.idClicked.connect(
         lambda i: window.nav.button(3).setText("События") if i == 3 else None)
     app.commitDataRequest.connect(lambda _: setattr(window, "quitting", True))
-    app.aboutToQuit.connect(window.worker.stop)
+    app.aboutToQuit.connect(window.stop_threads)
     if "--hidden" not in sys.argv:
         window.show()
     for number in (signal.SIGINT, signal.SIGTERM):

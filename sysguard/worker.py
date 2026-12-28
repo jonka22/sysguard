@@ -11,6 +11,7 @@ import time
 from PySide6.QtCore import QThread, Signal
 
 from .monitor import Monitor
+from .scanner import Cancelled, Scanner
 
 
 class LoginReader:
@@ -74,3 +75,26 @@ class Worker(QThread):
         self._stop.set()
         self.wait(5000)
         self.logins.stop()
+
+
+class ScanWorker(QThread):
+    progress = Signal(str)
+    found = Signal(object)
+    ended = Signal(bool)  # True, если проверка дошла до конца
+
+    def __init__(self, targets: list[str], quick: bool, cache_path):
+        super().__init__()
+        self.scanner = Scanner(targets, self.progress.emit, quick, cache_path)
+
+    def run(self):
+        try:
+            for finding in self.scanner.run():
+                self.found.emit(finding)
+        except Cancelled:
+            self.ended.emit(False)
+        else:
+            self.ended.emit(True)
+
+    def stop(self):
+        self.scanner.cancel()
+        self.wait(5000)

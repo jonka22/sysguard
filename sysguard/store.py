@@ -30,6 +30,7 @@ class Store:
     def __init__(self, folder: Path = DIR):
         self.events_path = folder / "events.jsonl"
         self.baseline_path = folder / "baseline.json"
+        self.scan_cache_path = folder / "scan_cache.db"
         self.lock = threading.Lock()  # пишет фоновый поток, очищает интерфейс
 
     def load_events(self) -> list[Event]:

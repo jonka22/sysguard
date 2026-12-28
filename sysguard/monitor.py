@@ -149,7 +149,8 @@ class Monitor:
         for p in procs:
             key = ("proc", p["pid"])
             alive.add(key)
-            if self.sustain.check(key, p["cpu"] >= self.config["proc_limit"], now, seconds):
+            if self.sustain.check(key, p["cpu"] >= self.config["proc_limit"]
+                                  and not p.get("own"), now, seconds):
                 self.emit("warn", "Ресурсы",
                           f"Процесс {p['name']} (PID {p['pid']}) грузит CPU: {p['cpu']:.0f}%", now)
         for key in [k for k in self.sustain.since if isinstance(k, tuple) and k not in alive]:
@@ -214,9 +215,10 @@ class Monitor:
         now = time.time()
         procs = []
         for proc in psutil.process_iter(["pid", "name", "username", "cpu_percent",
-                                         "memory_percent", "create_time"]):
+                                         "memory_percent", "create_time", "ppid"]):
             info = proc.info
             procs.append({"pid": info["pid"], "created": info["create_time"],
+                          "own": info["ppid"] == os.getpid(),
                           "name": info["name"] or "?", "user": info["username"] or "?",
                           "cpu": info["cpu_percent"] or 0.0, "ram": info["memory_percent"] or 0.0})
         cpu = psutil.cpu_percent()
