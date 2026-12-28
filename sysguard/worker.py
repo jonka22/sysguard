@@ -1,0 +1,72 @@
+"""Фоновый поток, чтобы интерфейс не подтормаживал."""
+
+import grp
+import os
+import queue
+import shutil
+import subprocess
+import threading
+import time
+
+from PySide6.QtCore import QThread, Signal
+
+from .monitor import Monitor
+
+
+class LoginReader:
+    """Читает новые записи sshd из журнала systemd."""
+
+    def __init__(self):
+        self.lines = queue.Queue()
+        self.process = None
+        if not shutil.which("journalctl"):
+            self.status = "Недоступно: нет journalctl."
+            return
+        self.process = subprocess.Popen(
+            ["journalctl", "-f", "-n", "0", "-o", "cat", "_COMM=sshd", "_COMM=sshd-session"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
+        threading.Thread(target=self._read, daemon=True).start()
+        groups = set()
+        for gid in os.getgroups():
+            try:
+                groups.add(grp.getgrgid(gid).gr_name)
+            except KeyError:
+                pass
+        full = os.geteuid() == 0 or groups & {"wheel", "adm", "systemd-journal"}
+        self.status = ("Слежу за входами по SSH." if full else
+                       "Нет прав на системный журнал: добавь себя в группу systemd-journal.")
+
+    def _read(self):
+        for line in self.process.stdout:
+            self.lines.put(line)
+
+    def stop(self):
+        if self.process:
+            self.process.terminate()
+
+
+class Worker(QThread):
+    updated = Signal(dict, list)
+
+    def __init__(self, config: dict):
+        super().__init__()
+        self.monitor = Monitor(config)
+        self.logins = LoginReader()
+        self._stop = threading.Event()
+
+    def run(self):
+        while not self._stop.is_set():
+            try:
+                while not self.logins.lines.empty():
+                    self.monitor.check_login(self.logins.lines.get(), time.time())
+                data = self.monitor.tick()
+            except Exception as error:  # монитор не должен молча умирать
+                self.monitor.emit("warn", "Ресурсы", f"Ошибка монитора: {error}")
+                data = {}
+            self.updated.emit(data, self.monitor.take_new())
+            self._stop.wait(1.5)
+
+    def stop(self):
+        self._stop.set()
+        self.wait(5000)
+        self.logins.stop()
