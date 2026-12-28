@@ -48,20 +48,24 @@ class LoginReader:
 class Worker(QThread):
     updated = Signal(dict, list)
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, store=None):
         super().__init__()
-        self.monitor = Monitor(config)
+        self.monitor = Monitor(config, store)
         self.logins = LoginReader()
         self._stop = threading.Event()
 
     def run(self):
+        last_error = None
         while not self._stop.is_set():
             try:
                 while not self.logins.lines.empty():
                     self.monitor.check_login(self.logins.lines.get(), time.time())
                 data = self.monitor.tick()
+                last_error = None
             except Exception as error:  # монитор не должен молча умирать
-                self.monitor.emit("warn", "Ресурсы", f"Ошибка монитора: {error}")
+                if str(error) != last_error:  # одна и та же ошибка не должна заспамить
+                    last_error = str(error)
+                    self.monitor.emit("warn", "Ресурсы", f"Ошибка монитора: {error}")
                 data = {}
             self.updated.emit(data, self.monitor.take_new())
             self._stop.wait(1.5)

@@ -22,6 +22,9 @@ class Ring(QWidget):
 
     def set_value(self, value: float):
         self.anim.stop()
+        if not self.isVisible():  # в фоне анимация только тратит CPU
+            self.value = float(value)
+            return
         self.anim.setStartValue(self.value)
         self.anim.setEndValue(float(value))
         self.anim.start()
@@ -49,9 +52,11 @@ class Chart(QWidget):
 
     POINTS = 60
 
-    def __init__(self):
+    def __init__(self, first: str, second: str, label=lambda v: f"{v:.0f}%", top=100.0):
+        """top=None: высота подстраивается под данные."""
         super().__init__()
-        self.setMinimumHeight(170)
+        self.names, self.label, self.top = (first, second), label, top
+        self.setMinimumHeight(130)
         self.series = {ACCENT: [0.0] * self.POINTS, "#42d6a4": [0.0] * self.POINTS}
         self.shift = 1.0
         self.anim = QVariantAnimation(self, duration=1400, startValue=0.0, endValue=1.0)
@@ -61,26 +66,37 @@ class Chart(QWidget):
         self.shift = float(value)
         self.update()
 
-    def push(self, cpu: float, ram: float):
-        for values, new in zip(self.series.values(), (cpu, ram)):
+    def push(self, first: float, second: float):
+        for values, new in zip(self.series.values(), (first, second)):
             values.append(new)
             del values[:-self.POINTS]
         self.anim.stop()
-        self.anim.start()
+        if self.isVisible():
+            self.anim.start()
+        else:
+            self.shift = 1.0
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height() - 24
-        p.setPen(QColor("#8d93ad"))
-        p.drawText(0, 14, "● CPU (синий)   ● Память (зелёный)")
+        x = 0
+        for name, (color, values) in zip(self.names, self.series.items()):
+            text = f"● {name}: {self.label(values[-1])}"
+            p.setPen(QColor(color))
+            p.drawText(x, 14, text)
+            x += p.fontMetrics().horizontalAdvance(text) + 24
+        top = self.top or max(1024.0, *(v * 1.1 for vs in self.series.values() for v in vs))
+        if not self.top:
+            p.setPen(QColor("#8d93ad"))
+            p.drawText(QRectF(0, 0, w, 20), Qt.AlignRight, f"макс. {self.label(top)}")
         p.setClipRect(0, 22, w, h + 2)
         p.setPen(QColor("#272c40"))
         for i in range(5):
             p.drawLine(0, int(22 + h * i / 4), w, int(22 + h * i / 4))
         step = w / (self.POINTS - 2)
         for color, values in self.series.items():
-            points = [QPointF((i - self.shift) * step, 22 + h - v / 100 * h)
+            points = [QPointF((i - self.shift) * step, 22 + h - v / top * h)
                       for i, v in enumerate(values)]
             path = QPainterPath(points[0])
             for point in points[1:]:
@@ -89,11 +105,11 @@ class Chart(QWidget):
             area.lineTo(points[-1].x(), 22 + h)
             area.lineTo(points[0].x(), 22 + h)
             fill = QLinearGradient(0, 22, 0, 22 + h)
-            top = QColor(color)
-            top.setAlpha(60)
-            fill.setColorAt(0, top)
-            top.setAlpha(0)
-            fill.setColorAt(1, top)
+            shade = QColor(color)
+            shade.setAlpha(60)
+            fill.setColorAt(0, shade)
+            shade.setAlpha(0)
+            fill.setColorAt(1, shade)
             p.fillPath(area, fill)
             p.setPen(QPen(QColor(color), 2))
             p.drawPath(path)

@@ -2,18 +2,23 @@ import json
 import os
 from pathlib import Path
 
+from .store import write_atomic
+
 PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "sysguard" / "config.json"
 
 DEFAULTS = {
     "cpu_limit": 90,      # % всей системы
     "ram_limit": 90,      # %
+    "disk_limit": 90,     # %
     "proc_limit": 90,     # % одного ядра
     "sustain": 10,        # секунд подряд до предупреждения
     "login_limit": 5,     # неудачных входов с одного адреса за минуту
     "notify": True,
+    "background": True,   # закрытие окна не останавливает наблюдение
     "watch": ["~/.bashrc", "~/.bash_profile", "~/.profile", "~/.ssh",
-              "~/.config/autostart", "/etc/passwd", "/etc/hosts",
-              "/etc/ssh", "/etc/crontab", "/etc/cron.d"],
+              "~/.config/autostart", "~/.config/systemd/user",
+              "/etc/passwd", "/etc/shadow", "/etc/sudoers", "/etc/sudoers.d", "/etc/hosts",
+              "/etc/ssh", "/etc/crontab", "/etc/cron.d", "/etc/systemd/system"],
 }
 
 
@@ -31,5 +36,4 @@ def load(path: Path = PATH) -> dict:
 
 
 def save(config: dict, path: Path = PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_atomic(path, json.dumps(config, ensure_ascii=False, indent=2))

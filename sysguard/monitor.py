@@ -10,7 +10,8 @@ from dataclasses import dataclass
 import psutil
 
 FAILED_LOGIN = re.compile(r"Failed \S+ for (?:invalid user )?.* from (\S+) port \d+")
-MAX_FILES = 2000
+MAX_FILES = 2000   # на каждую отслеживаемую папку
+MAX_CHANGES = 50   # событий о файлах за одну проверку
 
 
 @dataclass
@@ -40,29 +41,41 @@ class Sustain:
         return False
 
 
-def snapshot(paths: list[str]) -> dict:
-    """Метаданные файлов. Содержимое не читается."""
+def snapshot(paths: list[str]) -> tuple[dict, list[str]]:
+    """Метаданные файлов и список папок, не поместившихся в лимит. Содержимое не читается."""
     result = {}
+    truncated = []
 
-    def add(path):
+    def add(path, folder=False):
         try:
             info = os.lstat(path)
         except OSError:
             return
-        if not stat.S_ISDIR(info.st_mode):
-            result[path] = (info.st_mtime_ns, info.st_size, info.st_mode)
+        if folder or not stat.S_ISDIR(info.st_mode):
+            # ctime нельзя подделать через touch, поэтому подмена видна и при старом mtime
+            result[path] = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_mode,
+                            info.st_uid, info.st_gid, info.st_ino)
+
+    def scan(top):
+        count = 0
+        # В папку без прав не заглянуть, но её собственные метаданные доступны
+        for root, folders, files in os.walk(top, onerror=lambda e: add(e.filename, folder=True)):
+            folders.sort()
+            links = [f for f in folders if os.path.islink(os.path.join(root, f))]
+            for name in sorted(files + links):
+                if count >= MAX_FILES:
+                    truncated.append(top)
+                    return
+                add(os.path.join(root, name))
+                count += 1
 
     for raw in paths:
         path = os.path.expanduser(raw)
         if os.path.isdir(path):
-            for root, _, files in os.walk(path):
-                for name in files:
-                    if len(result) >= MAX_FILES:
-                        return result
-                    add(os.path.join(root, name))
+            scan(path)
         else:
             add(path)
-    return result
+    return result, truncated
 
 
 def diff(old: dict, new: dict) -> list[tuple[str, str]]:
@@ -70,6 +83,15 @@ def diff(old: dict, new: dict) -> list[tuple[str, str]]:
     changes += [("удалён", p) for p in old.keys() - new.keys()]
     changes += [("изменён", p) for p in old.keys() & new.keys() if old[p] != new[p]]
     return sorted(changes, key=lambda c: c[1])
+
+
+def network_bytes() -> tuple[int, int]:
+    """(принято, отправлено) физическими картами: иначе VPN и docker посчитались бы дважды."""
+    cards = psutil.net_io_counters(pernic=True)
+    cards.pop("lo", None)
+    physical = [c for name, c in cards.items() if os.path.exists(f"/sys/class/net/{name}/device")]
+    used = physical or list(cards.values())
+    return sum(c.bytes_recv for c in used), sum(c.bytes_sent for c in used)
 
 
 def listening_ports() -> dict:
@@ -89,12 +111,15 @@ def listening_ports() -> dict:
 
 
 class Monitor:
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, store=None):
         self.config = config
-        self.events = deque(maxlen=500)
+        self.store = store
         self.sustain = Sustain()
-        self.files = None
+        self.watch, self.files = (store and store.load_baseline()) or (None, None)
+        self.offline = self.files is not None  # первая проверка сравнивает с прошлым запуском
+        self.truncated = set()
         self.ports = None
+        self.traffic = None
         self.failures = defaultdict(deque)
         self.flagged = set()
         self._new = []
@@ -103,19 +128,23 @@ class Monitor:
 
     def emit(self, level: str, category: str, text: str, now: float | None = None):
         event = Event(now or time.time(), level, category, text)
-        self.events.append(event)
         self._new.append(event)
+        if self.store:
+            self.store.add_event(event)
 
     def take_new(self) -> list[Event]:
         new, self._new = self._new, []
         return new
 
-    def check_resources(self, cpu: float, ram: float, procs: list[dict], now: float):
+    def check_resources(self, cpu: float, ram: float, procs: list[dict], now: float,
+                        disk: float = 0.0):
         seconds = self.config["sustain"]
         for key, value, limit, title in (("cpu", cpu, self.config["cpu_limit"], "Процессор"),
                                          ("ram", ram, self.config["ram_limit"], "Память")):
             if self.sustain.check(key, value >= limit, now, seconds):
                 self.emit("warn", "Ресурсы", f"{title}: загрузка {value:.0f}%", now)
+        if self.sustain.check("disk", disk >= self.config["disk_limit"], now, seconds):
+            self.emit("warn", "Ресурсы", f"Диск заполнен на {disk:.0f}%", now)
         alive = set()
         for p in procs:
             key = ("proc", p["pid"])
@@ -126,12 +155,35 @@ class Monitor:
         for key in [k for k in self.sustain.since if isinstance(k, tuple) and k not in alive]:
             self.sustain.check(key, False, now, seconds)
 
-    def check_files(self, current: dict, now: float):
-        if self.files is not None:
-            for kind, path in diff(self.files, current)[:50]:
+    def check_files(self, current: dict, now: float, watch: list | None = None):
+        # Снимок по другому списку сравнивать нельзя: он становится новым образцом
+        if self.files is not None and watch == self.watch:
+            changes = diff(self.files, current)
+            note = " (пока SysGuard был закрыт)" if self.offline else ""
+            for kind, path in changes[:MAX_CHANGES]:
                 level = "critical" if "/.ssh/" in path or path.startswith("/etc/") else "warn"
-                self.emit(level, "Файлы", f"Файл {kind}: {path}", now)
-        self.files = current
+                self.emit(level, "Файлы", f"Файл {kind}{note}: {path}", now)
+            if len(changes) > MAX_CHANGES:
+                self.emit("warn", "Файлы",
+                          f"И ещё изменений в файлах{note}: {len(changes) - MAX_CHANGES}", now)
+        changed = current != self.files or watch != self.watch
+        self.files, self.watch, self.offline = current, watch, False
+        if changed and self.store:
+            self.store.save_baseline(watch, current)
+
+    def check_truncated(self, folders: list[str], now: float):
+        for folder in sorted(set(folders) - self.truncated):
+            self.emit("warn", "Файлы", f"Папка слишком большая, слежу только за первыми "
+                                       f"{MAX_FILES} файлами: {folder}", now)
+        self.truncated = set(folders)
+
+    def speed(self, total: tuple[int, int], now: float) -> tuple[float, float]:
+        """Байт в секунду (приём, отправка) с прошлого вызова."""
+        old, self.traffic = self.traffic, (now, total)
+        if old is None or now <= old[0]:
+            return 0.0, 0.0
+        # Счётчик уменьшается, если карту отключили
+        return tuple(max(0.0, (new - was) / (now - old[0])) for new, was in zip(total, old[1]))
 
     def check_ports(self, current: dict, now: float):
         if self.ports is not None:
@@ -161,22 +213,27 @@ class Monitor:
     def tick(self) -> dict:
         now = time.time()
         procs = []
-        for proc in psutil.process_iter(["pid", "name", "username", "cpu_percent", "memory_percent"]):
+        for proc in psutil.process_iter(["pid", "name", "username", "cpu_percent",
+                                         "memory_percent", "create_time"]):
             info = proc.info
-            procs.append({"pid": info["pid"], "name": info["name"] or "?",
-                          "user": info["username"] or "?",
+            procs.append({"pid": info["pid"], "created": info["create_time"],
+                          "name": info["name"] or "?", "user": info["username"] or "?",
                           "cpu": info["cpu_percent"] or 0.0, "ram": info["memory_percent"] or 0.0})
         cpu = psutil.cpu_percent()
+        disk = psutil.disk_usage("/").percent
         ram = psutil.virtual_memory().percent
-        self.check_resources(cpu, ram, procs, now)
+        self.check_resources(cpu, ram, procs, now, disk)
         try:
             self.check_ports(listening_ports(), now)
         except psutil.AccessDenied:
             pass
         if now - self._last_files >= 3:
             self._last_files = now
-            self.check_files(snapshot(self.config["watch"]), now)
-        procs.sort(key=lambda p: p["cpu"], reverse=True)
-        return {"cpu": cpu, "ram": ram, "disk": psutil.disk_usage("/").percent,
-                "procs": procs[:100], "ports": dict(self.ports or {}),
+            watch = list(self.config["watch"])  # интерфейс может сменить список во время обхода
+            files, truncated = snapshot(watch)
+            self.check_files(files, now, watch)
+            self.check_truncated(truncated, now)
+        down, up = self.speed(network_bytes(), now)
+        return {"cpu": cpu, "ram": ram, "disk": disk, "down": down, "up": up,
+                "procs": procs, "ports": dict(self.ports or {}),
                 "files": len(self.files or {})}
