@@ -99,9 +99,10 @@ def network_bytes() -> tuple[int, int]:
 
 
 class Monitor:
-    def __init__(self, config: dict, store=None):
+    def __init__(self, config: dict, store=None, history=None):
         self.config = config
         self.store = store
+        self.history = history
         self.sustain = Sustain()
         self.watch, self.files = (store and store.load_baseline()) or (None, None)
         self.offline = self.files is not None  # первая проверка сравнивает с прошлым запуском
@@ -238,6 +239,8 @@ class Monitor:
         ram = psutil.virtual_memory().percent
         own = sum(p["cpu"] for p in procs if p["own"]) / (os.cpu_count() or 1)
         self.check_resources(max(0.0, cpu - own), ram, procs, now, disk)
+        if self.history and self.config["history"]:
+            self.history.add(now, cpu, ram, procs)
         try:
             ports, self.talks = network.read()
             self.check_ports(ports, now)

@@ -15,6 +15,7 @@ DEFAULTS = {
     "login_limit": 5,     # неудачных входов с одного адреса за минуту
     "notify": True,
     "guard": True,        # проверять новые файлы в загрузках
+    "history": True,      # вести историю нагрузки
     "theme": "dark",      # dark, light, system
     "schedule": "weekly",  # off, daily, weekly, monthly
     "background": True,   # закрытие окна не останавливает наблюдение

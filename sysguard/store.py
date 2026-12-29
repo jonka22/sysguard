@@ -35,6 +35,7 @@ class Store:
         self.state_path = folder / "state.json"
         self.ignored_path = folder / "ignored.json"
         self.quarantine_path = folder / "quarantine"
+        self.history_path = folder / "history.db"
         self.lock = threading.Lock()  # пишет фоновый поток, очищает интерфейс
 
     def load_events(self) -> list[Event]:

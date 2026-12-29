@@ -21,6 +21,7 @@ from . import autostart
 from . import config as config_module
 from . import events as logic
 from . import help as help_texts
+from . import history as past
 from . import network, programs
 from .guard import DownloadGuard
 from .monitor import Event
@@ -32,10 +33,10 @@ from .style import C, icon, pixmap, sheet, system_dark, use
 from .tables import Bar, Table
 from .views import (Card, CardList, Elided, EventList, ItemCard, Scroll, Slider, StatusCard, Tile,
                     breakable, button, label, marked, plural)
-from .widgets import Chart, Pages, Ring
+from .widgets import Chart, Pages, Ring, Timeline
 from .worker import ScanWorker, Worker
 
-EVENTS, SCAN, HELP = 3, 4, 6   # номера разделов
+HISTORY, EVENTS, SCAN, HELP = 3, 4, 5, 7   # номера разделов
 ME = getpass.getuser()
 THREAT = re.compile(r"(?:Возможная|Найдена) угроза (\S+): (/.+)")
 def clear_box(box):
@@ -68,6 +69,7 @@ class Window(QMainWindow):
         self.quitting = self.told = False
         self.quarantine = Quarantine(store.quarantine_path)
         self.schedule = Schedule()
+        self.history = past.History(store.history_path)
         self.scan = None
         self.scheduled = False   # идёт проверка по расписанию
         self.findings = []
@@ -95,7 +97,8 @@ class Window(QMainWindow):
         self.pages = Pages()
         self.nav = QButtonGroup(self)
         builders = [("Обзор", "overview", self.overview), ("Процессы", "processes", self.processes),
-                    ("Сеть", "network", self.network), ("События", "events", self.event_page),
+                    ("Сеть", "network", self.network), ("История", "history", self.history_page),
+                    ("События", "events", self.event_page),
                     ("Проверка", "scan", self.scan_page), ("Настройки", "settings", self.settings),
                     ("Помощь", "help", self.help_page)]
         self.icons = []   # (кнопка, значок): перерисовываются при смене темы
@@ -132,7 +135,7 @@ class Window(QMainWindow):
         self.show_last_scan()
         self.show_quarantine()
         self.update_status()
-        self.worker = Worker(config, store)
+        self.worker = Worker(config, store, self.history)
         self.login_status.setText("Входы: " + self.worker.logins.status)
         self.worker.updated.connect(self.refresh)
         self.worker.start()
@@ -144,6 +147,8 @@ class Window(QMainWindow):
         self.nav.button(index).setChecked(True)
         if index == EVENTS:
             self.show_events()
+        elif index == HISTORY:
+            self.show_history()
         elif index == HELP:
             self.show_health()
         self.pages.go(index)
@@ -295,6 +300,100 @@ class Window(QMainWindow):
             if not some:
                 items.append({"text": empty})
         self.net_list.show_items(items)
+
+    def history_page(self, box):
+        box.addWidget(label("Почему тормозило? Здесь видно, когда компьютер был загружен и чем.",
+                            "muted", wrap=True))
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.period = QButtonGroup(self)
+        self.periods = ("today", "yesterday", "week", "month")
+        for index, name in enumerate(("Сегодня", "Вчера", "7 дней", "30 дней")):
+            chip = QPushButton(name, checkable=True, objectName="chip")
+            self.period.addButton(chip, index)
+            row.addWidget(chip)
+        self.period.button(0).setChecked(True)
+        self.period.idClicked.connect(lambda _: self.show_history())
+        row.addStretch()
+        row.addWidget(button("Очистить историю", self.clear_history))
+        box.addLayout(row)
+        card = Card()
+        self.timeline = Timeline()
+        self.timeline.describe = self.describe_point
+        card.box.addWidget(self.timeline)
+        box.addWidget(card)
+        self.history_list = CardList()
+        box.addWidget(self.history_list, 1)
+        self.history_timer = QTimer(self, interval=60000)
+        self.history_timer.timeout.connect(
+            lambda: self.isVisible() and self.pages.currentIndex() == HISTORY and self.show_history())
+        self.history_timer.start()
+
+    @staticmethod
+    def describe_point(point):
+        lines = [time.strftime("%d.%m %H:%M", time.localtime(point.time)),
+                 f"Процессор: {point.cpu:.0f}% (до {point.peak:.0f}%)", f"Память: {point.ram:.0f}%"]
+        lines += [f"{name}: {cpu:.0f}%" for name, cpu, _ in point.programs[:3] if cpu >= 1]
+        return "\n".join(lines)
+
+    def show_history(self):
+        name = self.periods[self.period.checkedId()]
+        start, end = past.period(name, time.time())
+        points = self.history.read(start, end)
+        long = name in ("week", "month")
+        size = {"week": 3600, "month": 3 * 3600}.get(name, past.SLOT)
+        self.timeline.set_points(past.merge(points, size) if long else points, start, end, size)
+        items = []
+        if not self.config["history"]:
+            items.append({"text": "Запись выключена. Включить можно в настройках: «Вести историю нагрузки»."})
+        if not points:
+            items.append({"text": "За это время записей нет. История копится, пока SysGuard запущен."})
+            self.history_list.show_items(items)
+            return
+
+        def clock(moment):
+            return time.strftime("%d.%m %H:%M" if long else "%H:%M", time.localtime(moment))
+
+        seconds = sum(p.seconds for p in points)
+        average = sum(p.cpu * p.seconds for p in points) / seconds
+        items.append({"text": f"Наблюдение шло {past.spent(seconds)}, с {clock(points[0].time)}. "
+                              f"Процессор в среднем занят на {average:.0f}%."})
+        items.append("Когда могло тормозить")
+        parts = past.heavy(points)
+        for part in parts[:5]:
+            busy, full = max(p.cpu for p in part), max(p.ram for p in part)
+            reason = []
+            if busy >= past.HEAVY_CPU:
+                reason.append(f"процессор до {busy:.0f}%")
+            if full >= past.HEAVY_RAM:
+                reason.append(f"память до {full:.0f}%")
+            blame = past.top(part)
+            if busy < past.HEAVY_CPU:  # не хватало памяти: важнее, кто занял её
+                blame.sort(key=lambda item: item[2], reverse=True)
+            items.append({"key": ("heavy", part[0].time), "level": "warn",
+                          "title": f"{clock(part[0].time)} – "
+                                   f"{time.strftime('%H:%M', time.localtime(part[-1].time + past.SLOT))}: "
+                                   + ", ".join(reason),
+                          "subtitle": "Больше всего занимали: " + ", ".join(b[0] for b in blame[:3]),
+                          "details": "\n".join(f"{n}: процессор {c:.0f}%, память до {programs.size(m)}"
+                                               for n, c, m in blame[:6])})
+        if not parts:
+            items.append({"text": "Таких моментов не было"})
+        items.append("Кто занимал больше всего")
+        for program, cpu, memory in past.top(points)[:10]:
+            about = programs.KNOWN.get(program, "")
+            items.append({"key": ("program", program), "level": "info", "title": program,
+                          "subtitle": "  •  ".join(filter(None, (
+                              about, f"процессор {cpu:.1f}% в среднем", f"память до {programs.size(memory)}")))})
+        self.history_list.show_items(items)
+
+    def clear_history(self):
+        answer = QMessageBox.question(self, "Очистить историю?",
+                                      "Удалить всю историю нагрузки? Вернуть её будет нельзя.",
+                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self.history.clear()
+            self.show_history()
 
     def event_page(self, box):
         row = QHBoxLayout()
@@ -687,6 +786,7 @@ class Window(QMainWindow):
         card = Card("Наблюдение")
         self.checkbox(card, "Уведомления на рабочий стол", "notify")
         self.checkbox(card, "Продолжать наблюдение после закрытия окна", "background")
+        self.checkbox(card, "Вести историю нагрузки (30 дней, только на этом компьютере)", "history")
         self.autostart_box = QCheckBox("Запускать при входе в систему", checked=autostart.enabled())
         self.autostart_box.toggled.connect(self.switch_autostart)
         card.box.addWidget(self.autostart_box)

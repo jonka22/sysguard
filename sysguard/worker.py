@@ -49,9 +49,9 @@ class LoginReader:
 class Worker(QThread):
     updated = Signal(dict, list)
 
-    def __init__(self, config: dict, store=None):
+    def __init__(self, config: dict, store=None, history=None):
         super().__init__()
-        self.monitor = Monitor(config, store)
+        self.monitor = Monitor(config, store, history)
         self.logins = LoginReader()
         self._stop = threading.Event()
 
@@ -70,6 +70,8 @@ class Worker(QThread):
                 data = {}
             self.updated.emit(data, self.monitor.take_new())
             self._stop.wait(1.5)
+        if self.monitor.history:
+            self.monitor.history.flush()
 
     def stop(self):
         self._stop.set()
