@@ -13,6 +13,7 @@ from . import packages
 
 FAILED_LOGIN = re.compile(r"Failed \S+ for (?:invalid user )?.* from (\S+) port \d+")
 MAX_FILES = 2000   # на каждую отслеживаемую папку
+OFFLINE = " (пока SysGuard был закрыт)"
 UPDATE_WAIT = 900  # секунд ждать конца установки пакетов
 MAX_CHANGES = 50   # событий о файлах за одну проверку
 
@@ -165,7 +166,7 @@ class Monitor:
         # Снимок по другому списку сравнивать нельзя: он становится новым образцом
         if self.files is not None and watch == self.watch:
             changes = diff(self.files, current)
-            note = " (пока SysGuard был закрыт)" if self.offline else ""
+            note = OFFLINE if self.offline else ""
             updates = self.updates() if self.updates else None
             for kind, path in changes[:MAX_CHANGES]:
                 level = "critical" if "/.ssh/" in path or path.startswith("/etc/") else "warn"

@@ -78,13 +78,15 @@ class Worker(QThread):
 
 
 class ScanWorker(QThread):
-    progress = Signal(str)
+    progress = Signal(str, str)
+    amount = Signal(int, int, int)
     found = Signal(object)
     ended = Signal(bool)  # True, если проверка дошла до конца
 
-    def __init__(self, targets: list[str], quick: bool, cache_path):
+    def __init__(self, targets: list[str], quick: bool, cache_path, ignored=()):
         super().__init__()
-        self.scanner = Scanner(targets, self.progress.emit, quick, cache_path)
+        self.scanner = Scanner(targets, lambda text, detail="": self.progress.emit(text, detail), quick,
+                               cache_path, ignored, self.amount.emit)
 
     def run(self):
         try:

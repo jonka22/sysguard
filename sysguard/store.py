@@ -32,6 +32,8 @@ class Store:
         self.baseline_path = folder / "baseline.json"
         self.scan_cache_path = folder / "scan_cache.db"
         self.guard_path = folder / "guard_time"
+        self.state_path = folder / "state.json"
+        self.ignored_path = folder / "ignored.json"
         self.lock = threading.Lock()  # пишет фоновый поток, очищает интерфейс
 
     def load_events(self) -> list[Event]:
@@ -75,6 +77,30 @@ class Store:
     def save_baseline(self, watch: list, files: dict) -> None:
         self._guard(lambda: write_atomic(self.baseline_path,
                                          json.dumps({"watch": watch, "files": files})))
+
+    def load_state(self) -> dict:
+        """seen: до какого времени всё просмотрено, resolved: тексты событий, scan: итог проверки."""
+        data = self._json(self.state_path)
+        return data if isinstance(data, dict) else {}
+
+    def save_state(self, state: dict) -> None:
+        self._guard(lambda: write_atomic(self.state_path, json.dumps(state, ensure_ascii=False)))
+
+    def load_ignored(self) -> list[dict]:
+        """Файлы, которые пользователь признал безопасными: threat, sha256, path."""
+        data = self._json(self.ignored_path)
+        return [item for item in data if isinstance(item, dict)
+                and {"threat", "sha256", "path"} <= item.keys()] if isinstance(data, list) else []
+
+    def save_ignored(self, items: list[dict]) -> None:
+        self._guard(lambda: write_atomic(self.ignored_path, json.dumps(items, ensure_ascii=False)))
+
+    @staticmethod
+    def _json(path):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
 
     def load_guard_time(self) -> float | None:
         try:

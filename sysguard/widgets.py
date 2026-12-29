@@ -5,14 +5,14 @@ from PySide6.QtCore import (QEasingCurve, QParallelAnimationGroup, QPoint, QPoin
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QStackedWidget, QWidget
 
-ACCENT, WARN, CRITICAL = "#6c8cff", "#ffb454", "#ff5d73"
+from .style import ACCENT, CRITICAL, WARN
 
 
 class Ring(QWidget):
     def __init__(self, title: str):
         super().__init__()
         self.title, self.value = title, 0.0
-        self.setMinimumSize(170, 190)
+        self.setMinimumSize(110, 140)
         self.anim = QVariantAnimation(self, duration=800, easingCurve=QEasingCurve.OutCubic)
         self.anim.valueChanged.connect(self._step)
 
@@ -33,14 +33,15 @@ class Ring(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         side = min(self.width(), self.height() - 28) - 16
-        rect = QRectF((self.width() - side) / 2, 8, side, side)
+        rect = QRectF((self.width() - side) / 2, (self.height() - side - 32) / 2, side, side)
         color = QColor(CRITICAL if self.value >= 90 else WARN if self.value >= 70 else ACCENT)
-        p.setPen(QPen(QColor("#272c40"), 12, Qt.SolidLine, Qt.RoundCap))
+        pen = max(8, side // 13)
+        p.setPen(QPen(QColor("#272c40"), pen, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(rect, 0, 360 * 16)
-        p.setPen(QPen(color, 12, Qt.SolidLine, Qt.RoundCap))
+        p.setPen(QPen(color, pen, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(rect, 90 * 16, int(-self.value / 100 * 360 * 16))
         p.setPen(QColor("#eef0fa"))
-        p.setFont(QFont(self.font().family(), 22, QFont.Bold))
+        p.setFont(QFont(self.font().family(), max(12, int(side / 7)), QFont.Bold))
         p.drawText(rect, Qt.AlignCenter, f"{self.value:.0f}%")
         p.setPen(QColor("#8d93ad"))
         p.setFont(QFont(self.font().family(), 11))
@@ -56,7 +57,7 @@ class Chart(QWidget):
         """top=None: высота подстраивается под данные."""
         super().__init__()
         self.names, self.label, self.top = (first, second), label, top
-        self.setMinimumHeight(130)
+        self.setMinimumHeight(120)
         self.series = {ACCENT: [0.0] * self.POINTS, "#42d6a4": [0.0] * self.POINTS}
         self.shift = 1.0
         self.anim = QVariantAnimation(self, duration=1400, startValue=0.0, endValue=1.0)
@@ -89,7 +90,9 @@ class Chart(QWidget):
         top = self.top or max(1024.0, *(v * 1.1 for vs in self.series.values() for v in vs))
         if not self.top:
             p.setPen(QColor("#8d93ad"))
-            p.drawText(QRectF(0, 0, w, 20), Qt.AlignRight, f"макс. {self.label(top)}")
+            text = f"макс. {self.label(top)}"
+            if x + p.fontMetrics().horizontalAdvance(text) < w:
+                p.drawText(QRectF(0, 0, w, 20), Qt.AlignRight, text)
         p.setClipRect(0, 22, w, h + 2)
         p.setPen(QColor("#272c40"))
         for i in range(5):

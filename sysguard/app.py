@@ -8,48 +8,34 @@ import time
 
 import psutil
 from PySide6.QtCore import QStandardPaths, QTimer, Qt
-from PySide6.QtGui import QColor, QIcon
+from PySide6.QtGui import QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
-                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                               QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-                               QSlider, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget)
+                               QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+                               QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from . import autostart
 from . import config as config_module
+from . import events as logic
 from .guard import DownloadGuard
 from .monitor import Event
-from .store import Store
+from .scanner import digest
+from .store import MAX_EVENTS, Store
+from .style import ACCENT, COLORS, STYLE, icon, pixmap
 from .tables import Table
-from .widgets import ACCENT, CRITICAL, WARN, Chart, Pages, Ring
+from .views import (Card, Elided, EventList, ItemCard, Scroll, Slider, StatusCard, breakable, button,
+                    label)
+from .widgets import Chart, Pages, Ring
 from .worker import ScanWorker, Worker
 
-STYLE = f"""
-QWidget {{ background: #12141f; color: #eef0fa; font-size: 14px; }}
-QLabel {{ background: transparent; }}
-#sidebar {{ background: #181b29; }}
-#sidebar QPushButton {{ text-align: left; border: none; border-radius: 10px; padding: 11px 16px;
-    background: transparent; color: #8d93ad; }}
-#sidebar QPushButton:hover {{ background: #222638; color: #eef0fa; }}
-#sidebar QPushButton:checked {{ background: {ACCENT}; color: white; }}
-#title {{ font-size: 24px; font-weight: bold; }}
-#muted {{ color: #8d93ad; }}
-QTableView, QListWidget, QLineEdit, QPlainTextEdit, QComboBox {{ background: #181b29;
-    border: 1px solid #272c40; border-radius: 10px; padding: 6px; }}
-QHeaderView::section {{ background: #181b29; color: #8d93ad; border: none; padding: 8px; }}
-QPushButton {{ background: #272c40; border: none; border-radius: 8px; padding: 9px 18px; }}
-QPushButton:disabled {{ color: #5a6078; }}
-QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #5a6078; border-radius: 5px; }}
-QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
-QSlider::groove:horizontal {{ height: 6px; background: #272c40; border-radius: 3px; }}
-QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 3px; }}
-QSlider::handle:horizontal {{ width: 16px; margin: -5px 0; border-radius: 8px; background: white; }}
-"""
-COLORS = {"info": "#8d93ad", "warn": WARN, "critical": CRITICAL}
+EVENTS, SCAN = 3, 4   # номера разделов
 HELP = """<h3>Что делает SysGuard</h3>
 <p>Следит за системой и предупреждает. Сам он ничего не удаляет и не завершает:
 процесс закроется, только если ты выберешь его в таблице и подтвердишь.</p>
 <h3>Уровни</h3>
+<p>На «Обзоре» видно, есть ли что-то, требующее внимания. «Просмотрено» убирает предупреждения оттуда,
+в «Событиях» они остаются.</p>
 <p><b>Серый</b>: к сведению. <b>Жёлтый</b>: стоит проверить. <b>Красный</b>: проверить сразу.</p>
 <h3>Что проверить при предупреждении</h3>
 <p><b>Процесс грузит CPU:</b> знакома ли программа? Сборка или игра это нормально.<br>
@@ -82,49 +68,63 @@ class Window(QMainWindow):
         super().__init__()
         self.config = config
         self.store = store
+        self.state = store.load_state()
+        self.events = store.load_events()
         self.quitting = self.told = False
         self.scan = None
+        self.findings = []
         self.data = {}
+        self.shown = None        # что сейчас на карточке состояния
+        self.events_dirty = True
         self.setWindowTitle("SysGuard")
-        self.resize(1050, 700)
+        self.resize(1120, 760)
 
         root = QWidget()
         layout = QHBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         sidebar = QFrame(objectName="sidebar")
-        sidebar.setFixedWidth(200)
+        sidebar.setFixedWidth(210)
         side = QVBoxLayout(sidebar)
-        side.addWidget(QLabel("🛡  SysGuard", objectName="title"))
+        side.setContentsMargins(12, 18, 12, 14)
+        logo = QHBoxLayout()
+        picture = QLabel(pixmap=pixmap("shield", ACCENT, 28))
+        logo.addSpacing(8)
+        logo.addWidget(picture)
+        logo.addWidget(label("SysGuard", "logo"), 1)
+        side.addLayout(logo)
         side.addSpacing(16)
         self.pages = Pages()
         self.nav = QButtonGroup(self)
-        builders = [("Обзор", self.overview), ("Процессы", self.processes), ("Сеть", self.network),
-                    ("События", self.event_page), ("Проверка", self.scan_page),
-                    ("Настройки", self.settings),
-                    ("Помощь", self.help_page)]
-        for index, (name, builder) in enumerate(builders):
-            button = QPushButton(name, checkable=True)
-            self.nav.addButton(button, index)
-            side.addWidget(button)
-            page = QWidget()
+        builders = [("Обзор", "overview", self.overview), ("Процессы", "processes", self.processes),
+                    ("Сеть", "network", self.network), ("События", "events", self.event_page),
+                    ("Проверка", "scan", self.scan_page), ("Настройки", "settings", self.settings),
+                    ("Помощь", "help", self.help_page)]
+        for index, (name, picture, builder) in enumerate(builders):
+            item = QPushButton(icon(picture), "  " + name, checkable=True)
+            self.nav.addButton(item, index)
+            side.addWidget(item)
+            page = QWidget(objectName="page")
+            page.setAttribute(Qt.WA_StyledBackground)
             box = QVBoxLayout(page)
-            box.setContentsMargins(24, 20, 24, 20)
-            box.addWidget(QLabel(name, objectName="title"))
+            box.setContentsMargins(26, 20, 26, 20)
+            box.setSpacing(12)
+            box.addWidget(label(name, "title"))
             builder(box)
             self.pages.addWidget(page)
         side.addStretch()
-        leave = QPushButton("Выйти")
+        leave = QPushButton(icon("exit"), "  Выйти")
         leave.clicked.connect(self.quit)
         side.addWidget(leave)
         self.nav.button(0).setChecked(True)
-        self.nav.idClicked.connect(self.pages.go)
+        self.nav.idClicked.connect(self.open_page)
         layout.addWidget(sidebar)
         layout.addWidget(self.pages)
         self.setCentralWidget(root)
 
-        for event in store.load_events():
-            self.add_event(event)
         self.make_tray()
+        self.show_last_scan()
+        self.update_status()
         self.worker = Worker(config, store)
         self.login_status.setText("Входы: " + self.worker.logins.status)
         self.worker.updated.connect(self.refresh)
@@ -133,32 +133,54 @@ class Window(QMainWindow):
         self.guard.event.connect(self.guard_event)
         self.guard.start()
 
+    def open_page(self, index):
+        self.nav.button(index).setChecked(True)
+        if index == EVENTS:
+            self.show_events()
+        self.pages.go(index)
+
     def overview(self, box):
-        self.status = QLabel("Собираю данные…", objectName="muted")
-        box.addWidget(self.status)
-        rings = QHBoxLayout()
+        self.hero = StatusCard(self.scan_now, lambda: self.open_page(EVENTS), self.mark_seen)
+        box.addWidget(self.hero)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        load = Card(layout=QHBoxLayout)
         self.rings = {key: Ring(title) for key, title in
                       (("cpu", "Процессор"), ("ram", "Память"), ("disk", "Диск"))}
         for ring in self.rings.values():
-            rings.addWidget(ring)
-        box.addLayout(rings)
+            load.box.addWidget(ring)
+        self.recent = Card("Последние события")
+        self.recent.setMinimumWidth(300)
+        self.recent_box = QVBoxLayout()
+        self.recent_box.setSpacing(8)
+        self.recent.box.addLayout(self.recent_box)
+        self.recent.box.addStretch()
+        row.addWidget(load, 3)
+        row.addWidget(self.recent, 2)
+        box.addLayout(row, 3)
+        charts = QHBoxLayout()
+        charts.setSpacing(12)
         self.chart = Chart("Процессор", "Память")
         self.net_chart = Chart("Приём", "Отправка", speed, top=None)
-        box.addWidget(self.chart, 1)
-        box.addWidget(self.net_chart, 1)
-        self.login_status = QLabel(objectName="muted")
-        self.login_status.setWordWrap(True)
-        box.addWidget(self.login_status)
-        self.guard_status = QLabel(objectName="muted", wordWrap=True)
-        box.addWidget(self.guard_status)
+        for chart in (self.chart, self.net_chart):
+            card = Card()
+            card.box.addWidget(chart)
+            charts.addWidget(card, 1)
+        box.addLayout(charts, 3)
+        self.status, self.login_status, self.guard_status = (
+            label("Собираю данные…", "small"), label(name="small", wrap=True), label(name="small", wrap=True))
+        for item in (self.status, self.login_status, self.guard_status):
+            box.addWidget(item)
+        box.setSpacing(10)
 
     def processes(self, box):
-        self.search = QLineEdit(placeholderText="Поиск по имени, пользователю или PID")
+        self.search = QLineEdit(placeholderText="Поиск по имени, пользователю или PID",
+                                clearButtonEnabled=True)
         self.proc_table = Table([("PID", ""), ("Имя", ""), ("Пользователь", ""),
                                  ("CPU %", ".0f"), ("Память %", ".1f")], 3, Qt.DescendingOrder)
         self.search.textChanged.connect(self.proc_table.proxy.setFilterFixedString)
-        self.kill_button = QPushButton("Завершить процесс", enabled=False)
-        self.kill_button.clicked.connect(self.kill)
+        self.kill_button = button("Завершить процесс", self.kill)
+        self.kill_button.setEnabled(False)
         self.proc_table.selectionModel().selectionChanged.connect(
             lambda *_: self.kill_button.setEnabled(self.proc_table.selected_key() is not None))
         box.addWidget(self.search)
@@ -166,41 +188,53 @@ class Window(QMainWindow):
         box.addWidget(self.kill_button, 0, Qt.AlignRight)
 
     def network(self, box):
-        box.addWidget(QLabel("TCP-порты, которые сейчас кто-то слушает", objectName="muted"))
+        box.addWidget(label("TCP-порты, которые сейчас кто-то слушает", "muted"))
         self.port_table = Table([("Порт", ""), ("Адрес", ""), ("Программа", "")], 0)
         box.addWidget(self.port_table)
 
     def event_page(self, box):
         row = QHBoxLayout()
-        self.filter = QComboBox()
-        self.filter.addItems(["Все", "Ресурсы", "Файлы", "Сеть", "Входы", "Проверка"])
-        self.filter.currentTextChanged.connect(self.apply_filter)
-        clear = QPushButton("Очистить")
-        clear.clicked.connect(self.clear_events)
-        row.addWidget(self.filter, 1)
-        row.addWidget(clear)
+        row.setSpacing(8)
+        self.filters = QButtonGroup(self)
+        for name in ("Все", "Важные", "Ресурсы", "Файлы", "Сеть", "Входы", "Проверка"):
+            chip = QPushButton(name, checkable=True, objectName="chip")
+            self.filters.addButton(chip)
+            row.addWidget(chip)
+        self.filters.buttons()[0].setChecked(True)
+        self.filters.buttonClicked.connect(lambda _: self.show_events())
+        row.addStretch()
+        row.addWidget(button("Очистить", self.clear_events))
         box.addLayout(row)
-        self.event_list = QListWidget()
-        self.event_list.setWordWrap(True)
-        box.addWidget(self.event_list)
+        self.event_list = EventList()
+        box.addWidget(self.event_list, 1)
+
+    def show_events(self):
+        chosen = self.filters.checkedButton().text()
+        self.event_list.show_events([e for e in self.events if chosen in ("Все", e.category)
+                                     or (chosen == "Важные" and e.level != "info")])
+        self.events_dirty = False
 
     def scan_page(self, box):
-        note = QLabel("Ищет вирусы, подменённые системные файлы, подозрительный автозапуск и слабые "
-                      "настройки. Ничего не удаляет и не меняет.", objectName="muted", wordWrap=True)
-        box.addWidget(note)
+        box.addWidget(label("Ищет вирусы, подменённые системные файлы, подозрительный автозапуск и "
+                            "слабые настройки. Ничего не удаляет и не меняет.", "muted", wrap=True))
+        card = Card()
         row = QHBoxLayout()
         self.scan_scope = QComboBox()
         self.scan_scope.addItems(["Быстрая, до 5 минут: загрузки, автозапуск, временные папки",
                                   "Вся домашняя папка (в первый раз долго)", "Выбрать папку…"])
-        self.scan_button = QPushButton("Начать проверку")
-        self.scan_button.clicked.connect(self.toggle_scan)
+        self.scan_button = button("Начать проверку", self.toggle_scan, "primary")
         row.addWidget(self.scan_scope, 1)
         row.addWidget(self.scan_button)
-        box.addLayout(row)
-        self.scan_status = QLabel("Проверка ещё не запускалась", objectName="muted", wordWrap=True)
-        self.scan_status.setMinimumWidth(1)  # длинный путь не должен растягивать окно
-        box.addWidget(self.scan_status)
-        self.scan_list = QListWidget(wordWrap=True, spacing=4)
+        card.box.addLayout(row)
+        self.scan_bar = QProgressBar(textVisible=False)
+        self.scan_bar.hide()
+        self.scan_status = label("Проверка ещё не запускалась", wrap=True)
+        self.scan_path = Elided()
+        self.scan_path.hide()
+        for item in (self.scan_status, self.scan_bar, self.scan_path):
+            card.box.addWidget(item)
+        box.addWidget(card)
+        self.scan_list = Scroll()
         box.addWidget(self.scan_list, 1)
 
     def scan_targets(self):
@@ -217,6 +251,12 @@ class Window(QMainWindow):
             "bin", ".local/bin", ".config/autostart", ".config/systemd/user")] + [
             "/tmp", "/var/tmp", "/dev/shm"]
 
+    def scan_now(self):
+        self.open_page(SCAN)
+        if not self.scan:
+            self.scan_scope.setCurrentIndex(0)
+            self.toggle_scan()
+
     def toggle_scan(self):
         if self.scan:
             self.scan_button.setEnabled(False)
@@ -226,26 +266,46 @@ class Window(QMainWindow):
         targets = self.scan_targets()
         if targets is None:
             return
-        self.scan_list.clear()
-        self.scan_counts = {"info": 0, "warn": 0, "critical": 0}
+        self.findings = []
+        self.scan_started = time.time()
+        self.show_findings()
         self.scan_scope.setEnabled(False)
         self.scan_button.setText("Остановить")
+        self.scan_bar.setRange(0, 0)  # сколько займут проверки системы, заранее неизвестно
+        self.scan_bar.show()
+        self.scan_path.show()
         self.scan = ScanWorker(targets, self.scan_scope.currentIndex() == 0,
-                               self.store.scan_cache_path)
-        self.scan.progress.connect(self.scan_status.setText)
+                               self.store.scan_cache_path, self.store.load_ignored())
+        self.scan.progress.connect(self.scan_progress)
+        self.scan.amount.connect(self.scan_amount)
         self.scan.found.connect(self.scan_found)
         self.scan.ended.connect(self.scan_ended)
         self.scan.start()
+        self.update_status(force=True)
+
+    def scan_progress(self, text, detail):
+        if self.scan and not self.scan.scanner.cancelled.is_set():
+            self.scan_status.setText(text)
+            self.scan_path.set_full(detail)
+
+    def scan_amount(self, percent, checked, total):
+        self.scan_bar.setRange(0, 100)
+        self.scan_bar.setValue(percent)
 
     def scan_found(self, finding):
-        self.scan_counts[finding.level] += 1
-        item = QListWidgetItem(f"●  {finding.title}" + (f"\n     {finding.advice}" if finding.advice else ""))
-        item.setForeground(QColor(COLORS[finding.level]))
-        order = ["critical", "warn", "info"]  # самое важное сверху
-        place = sum(self.scan_counts[level] for level in order[:order.index(finding.level) + 1]) - 1
-        self.scan_list.insertItem(place, item)
+        self.findings.append(vars(finding))
+        self.show_findings()
         if finding.level != "info":
             self.record(Event(time.time(), finding.level, "Проверка", finding.title))
+
+    def show_findings(self):
+        self.scan_list.clear()
+        order = ("critical", "warn", "info")  # самое важное сверху
+        for item in sorted(self.findings, key=lambda f: order.index(f["level"]))[:300]:
+            actions = [("Это не угроза", lambda f=item: self.ignore(f))] if item["threat"] else []
+            self.scan_list.box.addWidget(ItemCard(
+                item["level"], item["title"], advice=item["advice"], path=item["path"],
+                actions=actions, opened=item["level"] != "info"))
 
     def scan_ended(self, complete):
         self.scan.wait()
@@ -254,14 +314,89 @@ class Window(QMainWindow):
         self.scan_scope.setEnabled(True)
         self.scan_button.setEnabled(True)
         self.scan_button.setText("Начать проверку")
-        critical, warn = self.scan_counts["critical"], self.scan_counts["warn"]
-        result = (f"Опасных находок: {critical}, предупреждений: {warn}" if critical or warn
-                  else "Ничего подозрительного не найдено")
-        if remaining:
-            result += f". Не успел проверить файлов: {remaining}, запусти ещё раз, чтобы продолжить"
-        self.scan_status.setText(("Проверка завершена. " if complete else "Проверка остановлена. ") + result)
-        if complete and self.config["notify"]:
-            notify(f"Проверка завершена. {result}.")
+        self.scan_bar.hide()
+        self.scan_path.hide()
+        if complete:
+            self.state["scan"] = {"started": self.scan_started, "ended": time.time(),
+                                  "remaining": remaining, "findings": self.findings[:300]}
+            self.store.save_state(self.state)
+            self.show_last_scan()
+            if self.config["notify"]:
+                notify(self.scan_status.text())
+        else:
+            self.scan_status.setText("Проверка остановлена. Уже проверенные файлы запомнены.")
+        self.update_status(force=True)
+
+    def show_last_scan(self):
+        scan = self.state.get("scan")
+        if not scan:
+            return
+        self.findings = scan["findings"]
+        critical, warn = (sum(f["level"] == level for f in self.findings) for level in ("critical", "warn"))
+        text = f"Проверка завершена {logic.ago(scan['ended'], time.time())}. "
+        text += (f"Опасных находок: {critical}, предупреждений: {warn}." if critical or warn
+                 else "Ничего подозрительного не найдено.")
+        if scan["remaining"]:
+            text += f" Не успел проверить файлов: {scan['remaining']}, запусти ещё раз, чтобы продолжить."
+        self.scan_status.setText(text)
+        self.show_findings()
+
+    def ignore(self, finding):
+        path = finding["path"]
+        answer = QMessageBox.question(
+            self, "Это не угроза?",
+            f"Больше не предупреждать об этом файле?\n\n{breakable(path)}\n\nСделай это, только если уверен "
+            "в файле. Если он изменится, предупреждение появится снова. Отменить можно в настройках.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        mark = digest(path)
+        if mark:
+            self.store.save_ignored(self.store.load_ignored() + [
+                {"threat": finding["threat"], "sha256": mark,
+                 "path": path.encode("utf-8", "replace").decode()}])
+        else:
+            QMessageBox.information(self, "SysGuard", "Файл не прочитать: возможно, он уже удалён.")
+        self.state["resolved"] = (self.state.get("resolved", []) + [finding["title"]])[-200:]
+        self.findings = [f for f in self.findings if f is not finding]
+        if self.state.get("scan") and not self.scan:
+            self.state["scan"]["findings"] = self.findings
+            self.show_last_scan()
+        else:
+            self.show_findings()
+        self.store.save_state(self.state)
+        self.show_ignored()
+        self.update_status(force=True)
+
+    def mark_seen(self):
+        self.state["seen"] = time.time()
+        self.store.save_state(self.state)
+        self.update_status(force=True)
+
+    def update_status(self, force=False):
+        """Карточка состояния, счётчик в меню и последние события."""
+        now = time.time()
+        groups = logic.attention(self.events, self.state, now)
+        shown = ([g.last.text for g in groups], len(self.events), self.events[-1:], now // 60)
+        if shown == self.shown and not force:
+            return
+        self.shown = shown
+        self.hero.show_state(groups, self.state.get("scan"), self.scan is not None, now)
+        self.nav.button(EVENTS).setText("  События" + (f"   ({len(groups)})" if groups else ""))
+        while self.recent_box.count():
+            old = self.recent_box.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+        items = [g.last for g in groups] or [g.last for g in logic.group(self.events, by_day=False)]
+        for event in items[:4]:
+            line = Elided("")
+            line.set_full(event.text.replace(logic.OFFLINE, ""))
+            line.setToolTip(breakable(event.text))
+            line.setStyleSheet(f"color: {COLORS[event.level]};" if groups else "")  # просмотренное не пугает цветом
+            self.recent_box.addWidget(line)
+            self.recent_box.addWidget(label(f"{event.category}  •  {logic.ago(event.time, now)}", "small"))
+        if not items:
+            self.recent_box.addWidget(label("Событий пока нет", "muted"))
 
     @staticmethod
     def downloads():
@@ -274,72 +409,145 @@ class Window(QMainWindow):
         self.record(event)
         if event.level != "info":
             self.announce([event])
+        self.update_status()
 
     def record(self, event):
         self.store.add_event(event)
         self.add_event(event)
 
     def stop_threads(self):
+        if self.save_timer.isActive():  # последнее изменение ещё не записано
+            self.save_timer.stop()
+            self.save()
         if self.scan:
             self.scan.stop()
         self.guard.stop()
         self.worker.stop()
 
     def settings(self, box):
-        for key, title, low, high in (("cpu_limit", "Порог CPU, %", 50, 100),
-                                      ("ram_limit", "Порог памяти, %", 50, 100),
-                                      ("disk_limit", "Порог диска, %", 50, 100),
-                                      ("proc_limit", "Порог процесса, % ядра", 50, 100),
-                                      ("sustain", "Сколько секунд терпеть", 3, 60),
-                                      ("login_limit", "Неудачных входов в минуту", 3, 20)):
-            label = QLabel(f"{title}: {self.config[key]}")
-            slider = QSlider(Qt.Horizontal, minimum=low, maximum=high, value=self.config[key])
-            slider.valueChanged.connect(
-                lambda value, k=key, t=title, l=label: (self.config.__setitem__(k, value),
-                                                        l.setText(f"{t}: {value}")))
-            box.addWidget(label)
-            box.addWidget(slider)
-        self.notify_box = QCheckBox("Уведомления на рабочий стол", checked=self.config["notify"])
-        self.notify_box.toggled.connect(lambda on: self.config.__setitem__("notify", on))
-        self.background_box = QCheckBox("Продолжать наблюдение после закрытия окна",
-                                        checked=self.config["background"])
-        self.background_box.toggled.connect(
-            lambda on: self.config.__setitem__("background", on))
-        self.guard_box = QCheckBox("Проверять новые файлы в загрузках на вирусы",
-                                   checked=self.config["guard"])
-        self.guard_box.toggled.connect(lambda on: self.config.__setitem__("guard", on))
-        self.autostart_box = QCheckBox("Запускать при входе в систему",
-                                       checked=autostart.enabled())
-        for checkbox in (self.notify_box, self.guard_box, self.background_box, self.autostart_box):
-            box.addWidget(checkbox)
-        box.addWidget(QLabel("Отслеживаемые файлы и папки, по одному в строке"))
-        self.watch = QPlainTextEdit("\n".join(self.config["watch"]))
-        box.addWidget(self.watch, 1)
-        self.save_button = QPushButton("Сохранить")
-        self.save_button.clicked.connect(self.save)
-        box.addWidget(self.save_button)
+        self.save_timer = QTimer(self, singleShot=True, interval=600)
+        self.save_timer.timeout.connect(self.save)
+        page = Scroll(12)
+        box.addWidget(page, 1)
 
-    def help_page(self, box):
-        label = QLabel(HELP, wordWrap=True, alignment=Qt.AlignTop)
-        box.addWidget(label, 1)
+        card = Card("Наблюдение")
+        self.checkbox(card, "Уведомления на рабочий стол", "notify")
+        self.checkbox(card, "Продолжать наблюдение после закрытия окна", "background")
+        self.autostart_box = QCheckBox("Запускать при входе в систему", checked=autostart.enabled())
+        self.autostart_box.toggled.connect(self.switch_autostart)
+        card.box.addWidget(self.autostart_box)
+        page.box.addWidget(card)
+
+        card = Card("Проверка на вирусы")
+        self.checkbox(card, "Проверять новые файлы в загрузках", "guard")
+        card.box.addWidget(label("Файлы, которые ты признал безопасными:", "muted"))
+        self.ignored_box = QVBoxLayout()
+        card.box.addLayout(self.ignored_box)
+        self.show_ignored()
+        page.box.addWidget(card)
+
+        card = Card("Когда предупреждать")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(32)
+        grid.setVerticalSpacing(14)
+        for index, (key, title, low, high) in enumerate((
+                ("cpu_limit", "Процессор, %", 50, 100), ("ram_limit", "Память, %", 50, 100),
+                ("disk_limit", "Диск, %", 50, 100), ("proc_limit", "Один процесс, % ядра", 50, 100),
+                ("sustain", "Нагрузка держится, секунд", 3, 60),
+                ("login_limit", "Неудачных входов в минуту", 3, 20))):
+            cell, row = QVBoxLayout(), QHBoxLayout()
+            value = label(str(self.config[key]), "section")
+            row.addWidget(label(title), 1)
+            row.addWidget(value)
+            slider = Slider(Qt.Horizontal, minimum=low, maximum=high, value=self.config[key])
+            slider.setAccessibleName(title)
+            slider.valueChanged.connect(lambda number, k=key, v=value: (v.setText(str(number)),
+                                                                        self.change(k, number)))
+            cell.addLayout(row)
+            cell.addWidget(slider)
+            grid.addLayout(cell, index // 2, index % 2)
+        card.box.addLayout(grid)
+        page.box.addWidget(card)
+
+        card = Card("Важные файлы и папки")
+        card.box.addWidget(label("По одному в строке. SysGuard сообщит, если они изменятся.", "muted"))
+        self.watch = QPlainTextEdit("\n".join(self.config["watch"]))
+        self.watch.setMinimumHeight(190)
+        self.watch_button = button("Применить список", self.apply_watch)
+        self.watch_button.setEnabled(False)
+        self.watch.textChanged.connect(
+            lambda: self.watch_button.setEnabled(self.watch_lines() != self.config["watch"]))
+        card.box.addWidget(self.watch)
+        card.box.addWidget(self.watch_button, 0, Qt.AlignRight)
+        page.box.addWidget(card)
+        self.save_note = label("Изменения сохраняются сами", "small")
+        box.addWidget(self.save_note)
+
+    def checkbox(self, card, title, key):
+        item = QCheckBox(title, checked=self.config[key])
+        item.toggled.connect(lambda on: self.change(key, on))
+        card.box.addWidget(item)
+
+    def change(self, key, value):
+        self.config[key] = value
+        self.save_timer.start()
 
     def save(self):
-        watch = [line.strip() for line in self.watch.toPlainText().splitlines() if line.strip()]
-        if watch != self.config["watch"]:
-            self.config["watch"] = watch  # монитор сам примет новый список за образец
         try:
             config_module.save(self.config)
-            if self.autostart_box.isChecked() != autostart.enabled():
-                autostart.set_enabled(self.autostart_box.isChecked())
-            self.save_button.setText("Сохранено ✓")
+            self.save_note.setText("Изменения сохраняются сами")
         except OSError as error:
-            self.save_button.setText(f"Не удалось сохранить: {error.strerror}")
-        QTimer.singleShot(2000, lambda: self.save_button.setText("Сохранить"))
+            self.save_note.setText(f"Не удалось сохранить настройки: {error.strerror}")
+
+    def switch_autostart(self, on):
+        try:
+            autostart.set_enabled(on)
+        except OSError as error:
+            self.save_note.setText(f"Не удалось изменить автозапуск: {error.strerror}")
+
+    def watch_lines(self):
+        return [line.strip() for line in self.watch.toPlainText().splitlines() if line.strip()]
+
+    def apply_watch(self):
+        self.change("watch", self.watch_lines())  # монитор сам примет новый список за образец
+        self.watch_button.setEnabled(False)
+
+    def show_ignored(self):
+        while self.ignored_box.count():
+            old = self.ignored_box.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+        items = self.store.load_ignored()
+        for index, item in enumerate(items):
+            line = QWidget()
+            row = QHBoxLayout(line)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(label(breakable(f"{item['path']} ({item['threat']})"), wrap=True), 1)
+            row.addWidget(button("Вернуть", lambda i=index: self.restore(i)))
+            self.ignored_box.addWidget(line)
+        if not items:
+            self.ignored_box.addWidget(label("Пока нет", "small"))
+
+    def restore(self, index):
+        items = self.store.load_ignored()
+        del items[index:index + 1]
+        self.store.save_ignored(items)
+        self.show_ignored()
+
+    def help_page(self, box):
+        page = Scroll()
+        card = Card()
+        card.box.addWidget(QLabel(HELP, wordWrap=True, alignment=Qt.AlignTop))
+        page.box.addWidget(card)
+        box.addWidget(page, 1)
 
     def refresh(self, data, events):
         for event in events:
             self.add_event(event)
         self.announce([e for e in events if e.level != "info"])
+        self.update_status()
+        if self.events_dirty and self.isVisible() and self.pages.currentIndex() == EVENTS:
+            self.show_events()
         if not data:
             return
         self.data = data
@@ -357,7 +565,7 @@ class Window(QMainWindow):
         self.proc_table.refresh({(p["pid"], p["created"]): (
             p["pid"], p["name"], p["user"], p["cpu"], p["ram"]) for p in self.data["procs"]})
         self.port_table.refresh({(ip, port): (port, ip, name)
-                                       for (ip, port), name in self.data["ports"].items()})
+                                 for (ip, port), name in self.data["ports"].items()})
 
     def kill(self):
         key = self.proc_table.selected_key()
@@ -385,39 +593,27 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "SysGuard", "Нет прав: это процесс другого пользователя.")
 
     def add_event(self, event):
-        stamp = time.strftime("%d.%m %H:%M:%S", time.localtime(event.time))
-        item = QListWidgetItem(f"●  {stamp}   {event.category}: {event.text}")
-        item.setForeground(QColor(COLORS[event.level]))
-        item.setData(Qt.UserRole, event.category)
-        self.event_list.insertItem(0, item)
-        item.setHidden(self.filter.currentText() not in ("Все", event.category))
-        while self.event_list.count() > 500:
-            self.event_list.takeItem(500)
+        self.events.append(event)
+        del self.events[:-MAX_EVENTS]
+        self.events_dirty = True
 
     def announce(self, events):
-        if not events:
-            return
-        if self.pages.currentIndex() != 3 or not self.isVisible():
-            self.nav.button(3).setText("События  ●")
-        if self.config["notify"]:
+        if events and self.config["notify"]:
             for event in events[:3]:
                 notify(event.text)
             if len(events) > 3:  # обновление системы не должно завалить рабочий стол
                 notify(f"И ещё предупреждений: {len(events) - 3}. Смотри раздел «События».")
 
     def clear_events(self):
-        self.event_list.clear()
+        self.events.clear()
         self.store.clear_events()
-
-    def apply_filter(self, category):
-        for i in range(self.event_list.count()):
-            item = self.event_list.item(i)
-            item.setHidden(category not in ("Все", item.data(Qt.UserRole)))
+        self.show_events()
+        self.update_status(force=True)
 
     def make_tray(self):
-        icon = QIcon.fromTheme("security-high", self.style().standardIcon(QStyle.SP_ComputerIcon))
-        self.setWindowIcon(icon)
-        self.tray = QSystemTrayIcon(icon, self, toolTip="SysGuard")
+        image = QIcon.fromTheme("security-high", QIcon(pixmap("shield", ACCENT, 64)))
+        self.setWindowIcon(image)
+        self.tray = QSystemTrayIcon(image, self, toolTip="SysGuard")
         self.tray_menu = QMenu(self)
         self.tray_menu.addAction("Открыть", self.reveal)
         self.tray_menu.addAction("Выйти", self.quit)
@@ -430,8 +626,6 @@ class Window(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
-        if self.pages.currentIndex() == 3:
-            self.nav.button(3).setText("События")
         if self.data:
             self.show_tables()
 
@@ -493,8 +687,6 @@ def main():
         read()  # данные могли прийти раньше подписки
 
     server.newConnection.connect(on_connect)
-    window.nav.idClicked.connect(
-        lambda i: window.nav.button(3).setText("События") if i == 3 else None)
     app.commitDataRequest.connect(lambda _: setattr(window, "quitting", True))
     app.aboutToQuit.connect(window.stop_threads)
     if "--hidden" not in sys.argv:

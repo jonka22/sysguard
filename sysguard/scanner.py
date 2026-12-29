@@ -55,6 +55,8 @@ class Finding:
     level: str   # info, warn, critical
     title: str
     advice: str = ""
+    path: str = ""
+    threat: str = ""   # имя вируса, если это находка ClamAV
 
 
 class Cancelled(Exception):
@@ -62,12 +64,14 @@ class Cancelled(Exception):
 
 
 class Scanner:
-    def __init__(self, targets: list[str], progress=lambda text: None,
-                 quick: bool = False, cache_path=None):
+    def __init__(self, targets: list[str], progress=lambda text, detail="": None,
+                 quick: bool = False, cache_path=None, ignored=(), amount=lambda *numbers: None):
         self.targets = targets
         self.progress = progress
         self.cancelled = threading.Event()
         self.quick = quick
+        self.amount = amount  # (процент, проверено, всего)
+        self.ignored = {(item["threat"], item["sha256"]) for item in ignored}
         self.cache_path = cache_path
         self.processes = set()
         self.expired = threading.Event()
@@ -192,7 +196,7 @@ class Scanner:
                 continue
             if path.startswith(TEMP) and not path.startswith("/tmp/.mount_"):  # там живут AppImage
                 yield Finding("warn", f"Программа {name} (PID {pid}) запущена из временной папки: {path}",
-                              "Так часто делают вредоносные программы. Если не узнаёшь её, заверши.")
+                              "Так часто делают вредоносные программы. Если не узнаёшь её, заверши.", path)
 
     def ports(self):
         found = {}
@@ -219,7 +223,7 @@ class Scanner:
                 for pattern, meaning in SUSPICIOUS:
                     if pattern.search(text):
                         yield Finding("critical", f"Автозапуск {meaning}: {path}",
-                                      "Открой файл и проверь, что эту строку добавил ты.")
+                                      "Открой файл и проверь, что эту строку добавил ты.", str(path))
 
     def ssh_keys(self):
         folder = Path("~/.ssh").expanduser()
@@ -228,7 +232,7 @@ class Scanner:
                 private = path.is_file() and b"PRIVATE KEY" in path.open("rb").read(100)
                 if private and path.stat().st_mode & 0o077:
                     yield Finding("warn", f"Закрытый ключ доступен другим пользователям: {path}",
-                                  f"Исправь: chmod 600 '{path}'")
+                                  f"Исправь: chmod 600 '{path}'", str(path))
             except OSError:
                 pass
 
@@ -250,7 +254,7 @@ class Scanner:
             list(self.lines(["rpm", "-qf", path], errors))
             if errors[0]:
                 yield Finding("critical", f"Программа с правами root не из пакетов системы: {path}",
-                              "Через такой файл можно захватить систему. Проверь, откуда он.")
+                              "Через такой файл можно захватить систему. Проверь, откуда он.", path)
 
     def packages(self):
         if not shutil.which("rpm"):
@@ -268,7 +272,7 @@ class Scanner:
             yield Finding("warn", "Базы вирусов старше недели", "Обнови: sudo freshclam")
         version = " ".join(f"{p.name}:{p.stat().st_mtime_ns}" for p in bases)
 
-        self.progress("Проверяю на вирусы: составляю список файлов…")
+        self.progress("Ищу вирусы: составляю список файлов…")
         files, skipped = self.collect()
         with contextlib.closing(Cache(self.cache_path)) as cache:
             todo = {path: info for path, info in files.items()
@@ -321,10 +325,10 @@ class Scanner:
 
     def clam(self, todo: dict, cache, version: str, known: int, skipped: int):
         total, size = len(todo), sum(info.st_size for info in todo.values())
-        checked = unread = done = 0
+        checked = unread = done = excluded = 0
         started, shown, failures = time.time(), 0.0, []
         if todo:
-            self.progress(f"Проверяю на вирусы: загружаю базы, файлов: {total}…")
+            self.progress(f"Ищу вирусы: загружаю базы, файлов: {spaced(total)}…")
         timer = threading.Timer(QUICK_TIME, self.expire)
         timer.daemon = True
         if self.quick:
@@ -336,11 +340,14 @@ class Scanner:
                 copies = groups.get(path, [path])
                 if result.endswith(" FOUND"):
                     checked += len(copies)
-                    for copy in copies:
-                        yield Finding("critical",
-                                      f"Возможная угроза {result.removesuffix(' FOUND')}: {readable(copy)}",
-                                      "Не открывай файл. Бывают ложные срабатывания, особенно в "
-                                      "играх: проверь его на virustotal.com.")
+                    threat = result.removesuffix(" FOUND")
+                    if self.ignored and (threat, digest(path)) in self.ignored:
+                        excluded += len(copies)
+                    else:
+                        for copy in copies:
+                            yield Finding("critical", f"Возможная угроза {threat}: {readable(copy)}",
+                                          "Не открывай файл. Бывают ложные срабатывания, особенно в "
+                                          "играх: проверь его на virustotal.com.", copy, threat)
                 elif result in ("OK", "Empty file"):
                     checked += len(copies)
                     for copy in copies:
@@ -353,9 +360,9 @@ class Scanner:
                 done += sum(todo[copy].st_size for copy in copies if copy in todo)
                 if time.time() - shown > 0.3:
                     shown = time.time()
-                    self.progress(f"Проверяю на вирусы: {checked + unread} из {total} файлов, "
-                                  f"{100 * done // max(size, 1)}%, прошло "
-                                  f"{duration(shown - started)}. {readable(path)}")
+                    self.amount(100 * done // max(size, 1), checked + unread, total)
+                    self.progress(f"Ищу вирусы: {spaced(checked + unread)} из {spaced(total)} файлов, "
+                                  f"прошло {duration(shown - started)}", readable(path))
         timer.cancel()
         self.checked += checked
         self.remaining = total - checked - unread if self.expired.is_set() else 0
@@ -369,6 +376,8 @@ class Scanner:
             notes.append(f"пропущено: {skipped}")
         if self.remaining:
             notes.append(f"осталось на следующий раз: {self.remaining}")
+        if excluded:
+            notes.append(f"признано безопасным тобой: {excluded}")
         if unread:
             notes.append(f"не удалось прочитать: {unread}")
         advice = ("Быстрая проверка пропускает видео, картинки, ресурсы игр и файлы больше 25 МБ."
@@ -391,11 +400,7 @@ class Scanner:
             for path in paths:
                 if self.cancelled.is_set():
                     raise Cancelled
-                try:
-                    with open(path, "rb") as file:
-                        key = hashlib.file_digest(file, "sha256").digest()
-                except OSError:
-                    key = path
+                key = digest(path) or path
                 same.setdefault(key, []).append(path)
             groups.update((copies[0], copies) for copies in same.values())
         return groups
@@ -554,6 +559,19 @@ def is_program(path: str) -> bool:
         return False
 
 
+def digest(path: str) -> str:
+    """Отпечаток содержимого, пустой, если файл не прочитать."""
+    try:
+        with open(path, "rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
+    except OSError:
+        return ""
+
+
+def spaced(number: int) -> str:
+    return f"{number:,}".replace(",", "\u00a0")
+
+
 def readable(path: str) -> str:
     return path.encode("utf-8", "replace").decode()
 
@@ -633,7 +651,7 @@ def parse_verify(lines):
         flags, kind, path = match.groups()
         if flags[2] == "5" and kind is None:
             yield Finding("critical", f"Системный файл отличается от оригинала: {path}",
-                          "Узнай пакет (rpm -qf файл) и переустанови его: sudo dnf reinstall пакет")
+                          "Узнай пакет (rpm -qf файл) и переустанови его: sudo dnf reinstall пакет", path)
         elif flags[2] == "?":
             unread += 1
     if unread:

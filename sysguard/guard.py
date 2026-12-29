@@ -143,7 +143,8 @@ class DownloadGuard(QThread):
             self.halt.wait(3)
 
     def check(self, paths: list[str]):
-        self.scanner = Scanner(paths, quick=len(paths) > MANY, cache_path=self.store.scan_cache_path)
+        self.scanner = Scanner(paths, quick=len(paths) > MANY, cache_path=self.store.scan_cache_path,
+                               ignored=self.store.load_ignored())
         if self.halt.is_set():
             raise Cancelled
         threats = problems = 0

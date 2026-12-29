@@ -1,0 +1,259 @@
+"""Карточки и мелкие элементы окна."""
+
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
+                               QSlider, QVBoxLayout, QWidget)
+
+from . import events as logic
+from .style import ACCENT, COLORS, CRITICAL, OK, WARN, pixmap
+
+
+def label(text="", name="", wrap=False) -> QLabel:
+    """Обычный текст: имена файлов не должны превращаться в разметку."""
+    return QLabel(text, objectName=name, wordWrap=wrap, textFormat=Qt.PlainText)
+
+
+def breakable(text: str) -> str:
+    """Разрешает перенос длинных путей невидимыми пробелами. Только для показа."""
+    text = text.encode("utf-8", "replace").decode()
+    return re.sub(r"([/_.\-])", "\\1\u200b", text)
+
+
+def button(text, action, name="") -> QPushButton:
+    result = QPushButton(text, objectName=name)
+    result.clicked.connect(lambda: action())
+    return result
+
+
+def show_in_folder(path: str):
+    """Открывает папку и выделяет файл, сам файл не запускается."""
+    target = Path(path)
+    if shutil.which("gdbus") and target.exists():
+        done = subprocess.run(
+            ["gdbus", "call", "--session", "--timeout", "3", "--dest", "org.freedesktop.FileManager1",
+             "--object-path", "/org/freedesktop/FileManager1",
+             "--method", "org.freedesktop.FileManager1.ShowItems", f"['{target.as_uri()}']", ""],
+            capture_output=True)
+        if done.returncode == 0:
+            return
+    while not target.is_dir():
+        target = target.parent
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+
+class Card(QFrame):
+    def __init__(self, title="", layout=QVBoxLayout):
+        super().__init__(objectName="card")
+        self.box = layout(self)
+        self.box.setContentsMargins(18, 14, 18, 14)
+        self.box.setSpacing(10)
+        if title:
+            self.box.addWidget(label(title, "section"))
+
+
+class Elided(QLabel):
+    """Одна строка, длинный путь сокращается посередине."""
+
+    def __init__(self, name="small"):
+        super().__init__(objectName=name, textFormat=Qt.PlainText)
+        self.full = ""
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def set_full(self, text):
+        self.full = text
+        self.setText(self.fontMetrics().elidedText(text, Qt.ElideMiddle, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.set_full(self.full)
+
+
+class Slider(QSlider):
+    """Не перехватывает колёсико: страница прокручивается, а порог не сбивается."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class StatusCard(Card):
+    """Ответ на вопрос «всё ли в порядке?»."""
+
+    def __init__(self, scan, details, seen):
+        super().__init__(layout=QHBoxLayout)
+        self.box.setSpacing(16)
+        self.picture = QLabel()
+        texts = QVBoxLayout()
+        texts.setSpacing(4)
+        self.heading, self.note = label(name="heading"), label(name="muted", wrap=True)
+        texts.addWidget(self.heading)
+        texts.addWidget(self.note)
+        self.scan_button = button("Проверить сейчас", scan, "primary")
+        self.details_button = button("Посмотреть", details)
+        self.seen_button = button("Просмотрено", seen)
+        self.seen_button.setToolTip("Убрать эти предупреждения отсюда. В «Событиях» они останутся.")
+        self.box.addWidget(self.picture)
+        self.box.addLayout(texts, 1)
+        for item in (self.details_button, self.seen_button, self.scan_button):
+            self.box.addWidget(item)
+
+    def show_state(self, groups, scan, scanning, now):
+        if groups:
+            critical = any(g.last.level == "critical" for g in groups)
+            color, name = (CRITICAL if critical else WARN), "alert"
+            heading = f"Нужно внимание: {len(groups)}"
+        elif scan:
+            color, name, heading = OK, "ok", "Замечаний нет"
+        else:
+            color, name, heading = ACCENT, "unknown", "Наблюдение включено"
+        if scanning:
+            note = "Идёт проверка…"
+        elif not scan:
+            note = "Полная картина появится после первой проверки"
+        else:
+            note = f"Последняя проверка: {logic.ago(scan['ended'], now)}"
+            if scan.get("remaining"):
+                note += ", прошли не все файлы"
+            elif now - scan["ended"] > 14 * 86400:
+                note += ", пора повторить"
+        self.picture.setPixmap(pixmap(name, color, 52))
+        self.heading.setText(heading)
+        self.note.setText(note)
+        self.details_button.setVisible(bool(groups))
+        self.seen_button.setVisible(bool(groups))
+        self.scan_button.setText("Открыть проверку" if scanning else "Проверить сейчас")
+
+
+class ItemCard(QFrame):
+    """Событие или находка: цветная полоса, заголовок и раскрывающиеся подробности."""
+
+    toggled = Signal(bool)
+
+    def __init__(self, level, title, subtitle="", count=1, advice="", details="", path="",
+                 actions=(), opened=False):
+        super().__init__(objectName="click")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName(title)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 11, 16, 11)
+        row.setSpacing(12)
+        stripe = QFrame()
+        stripe.setFixedWidth(4)
+        stripe.setStyleSheet(f"background: {COLORS[level]}; border-radius: 2px;")
+        row.addWidget(stripe)
+        body = QVBoxLayout()
+        body.setSpacing(4)
+        row.addLayout(body, 1)
+        head = QHBoxLayout()
+        head.addWidget(label(breakable(title), wrap=True), 1)
+        if count > 1:
+            head.addWidget(label(f"{count} раз" if count % 10 not in (2, 3, 4) or 11 < count % 100 < 15
+                                 else f"{count} раза", "badge"), 0, Qt.AlignTop)
+        body.addLayout(head)
+        if subtitle:
+            body.addWidget(label(subtitle, "small"))
+        self.more = QWidget()
+        more = QVBoxLayout(self.more)
+        more.setContentsMargins(0, 6, 0, 2)
+        more.setSpacing(8)
+        if advice:
+            tip = label(advice, wrap=True)
+            tip.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            tip.setCursor(Qt.IBeamCursor)
+            more.addWidget(tip)
+        if details:
+            more.addWidget(label(details, "small", wrap=True))
+        buttons = QHBoxLayout()
+        if path:
+            buttons.addWidget(button("Показать в папке", lambda: show_in_folder(path)))
+            buttons.addWidget(button("Скопировать путь",
+                                     lambda: QGuiApplication.clipboard().setText(path)))
+        for text, action in actions:
+            buttons.addWidget(button(text, action))
+        if buttons.count():
+            buttons.addStretch()
+            more.addLayout(buttons)
+        body.addWidget(self.more)
+        self.more.setVisible(opened)
+        self.expandable = bool(more.count())
+
+    def toggle(self):
+        if self.expandable:
+            self.more.setVisible(self.more.isHidden())
+            self.toggled.emit(not self.more.isHidden())
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.toggle()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.toggle()
+        else:
+            super().keyPressEvent(event)
+
+
+class Scroll(QScrollArea):
+    """Прокручиваемый столбик карточек."""
+
+    def __init__(self, spacing=8):
+        super().__init__(widgetResizable=True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setFocusPolicy(Qt.NoFocus)
+        inner = QWidget(objectName="scroll")
+        self.box = QVBoxLayout(inner)
+        self.box.setContentsMargins(0, 0, 8, 0)
+        self.box.setSpacing(spacing)
+        self.box.setAlignment(Qt.AlignTop)
+        self.setWidget(inner)
+
+    def clear(self):
+        while self.box.count():
+            item = self.box.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+
+
+class EventList(Scroll):
+    """События по дням, одинаковые собраны вместе."""
+
+    LIMIT = 100
+
+    def __init__(self):
+        super().__init__()
+        self.opened = set()
+
+    def show_events(self, events, empty="Событий пока нет"):
+        place = self.verticalScrollBar().value()
+        self.clear()
+        groups, now, day = logic.group(events), time.time(), None
+        if not groups:
+            self.box.addWidget(label(empty, "muted"), 0, Qt.AlignHCenter)
+        for group in groups[:self.LIMIT]:
+            title = logic.day_title(group.last.time, now)
+            if title != day:
+                day = title
+                self.box.addWidget(label(title, "section"))
+            self.box.addWidget(self.card(group, day))
+        if len(groups) > self.LIMIT:
+            self.box.addWidget(label(f"Показаны последние {self.LIMIT}. Более старые можно найти "
+                                     "через фильтр.", "muted"))
+        self.verticalScrollBar().setValue(place)
+
+    def card(self, group, day):
+        event, count = group.last, len(group.events)
+        clock = [time.strftime("%H:%M:%S", time.localtime(e.time)) for e in group.events]
+        details = "Когда: " + ", ".join(clock[:12]) + (" и раньше" if count > 12 else "") if count > 1 else ""
+        name = (day, logic.key(event))
+        card = ItemCard(event.level, event.text, f"{event.category}  •  {clock[0]}", count,
+                        logic.advice(event.text), details, group.path, opened=name in self.opened)
+        card.toggled.connect(lambda on: self.opened.add(name) if on else self.opened.discard(name))
+        return card

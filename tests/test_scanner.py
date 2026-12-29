@@ -59,6 +59,16 @@ class ScannerTest(unittest.TestCase):
         (self.files / "c").write_text("3")
         self.assertIn("проверил файлов: 2", list(scan.viruses())[-1].title)
 
+    def test_ignored_until_file_changes(self):
+        scan = self.fake_clamscan(self.SCAN)
+        target = self.files / "a: b"
+        scan.ignored = {("Eicar", scanner.digest(str(target)))}
+        found = list(scan.viruses())
+        self.assertEqual([f.level for f in found], ["info"])
+        self.assertIn("признано безопасным тобой: 1", found[0].title)
+        target.write_text("changed")
+        self.assertEqual(list(scan.viruses())[0].threat, "Eicar")
+
     def test_full_scan_ignores_quick_results(self):
         scan = self.fake_clamscan(self.SCAN, quick=True)
         list(scan.viruses())
