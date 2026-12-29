@@ -9,7 +9,7 @@ from PySide6.QtSvg import QSvgRenderer
 ACCENT, OK, WARN, CRITICAL = "#6c8cff", "#42d6a4", "#ffb454", "#ff5d73"
 TEXT, MUTED = "#eef0fa", "#8d93ad"
 BACK, CARD, LINE = "#12141f", "#181b29", "#272c40"
-COLORS = {"info": MUTED, "warn": WARN, "critical": CRITICAL}
+COLORS = {"info": MUTED, "ok": OK, "warn": WARN, "critical": CRITICAL}
 ASSETS = (Path(__file__).parent / "assets").as_posix()
 
 STYLE = f"""
@@ -28,6 +28,8 @@ QMainWindow, #page, QDialog, QMenu {{ background: {BACK}; }}
 #section {{ font-size: 15px; font-weight: bold; }}
 #muted {{ color: {MUTED}; }}
 #small {{ color: {MUTED}; font-size: 12px; }}
+#value {{ font-size: 20px; font-weight: bold; }}
+#step {{ background: #2f3a66; border-radius: 15px; font-weight: bold; }}
 #badge {{ background: {LINE}; color: {TEXT}; border-radius: 9px; padding: 1px 8px; font-size: 12px; }}
 QLineEdit, QPlainTextEdit, QComboBox {{ background: {CARD}; border: 1px solid {LINE};
     border-radius: 10px; padding: 9px 12px; selection-background-color: {ACCENT}; }}

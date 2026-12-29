@@ -20,7 +20,7 @@ from pathlib import Path
 
 import psutil
 
-from .monitor import listening_ports
+from . import network
 
 TEMP = ("/tmp/", "/var/tmp/", "/dev/shm/")
 CLAM_DB = Path("/var/lib/clamav")
@@ -200,7 +200,7 @@ class Scanner:
 
     def ports(self):
         found = {}
-        for (ip, port), name in listening_ports().items():
+        for (ip, port), name in network.read()[0].items():
             if not ip.startswith(("127.", "::ffff:127.")) and ip != "::1":
                 found[port] = name
         if found:

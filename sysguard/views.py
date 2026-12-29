@@ -26,6 +26,12 @@ def breakable(text: str) -> str:
     return re.sub(r"([/_.\-])", "\\1\u200b", text)
 
 
+def plural(number: int, one: str, few: str, many: str) -> str:
+    if 10 < number % 100 < 15:
+        return many
+    return one if number % 10 == 1 else few if number % 10 in (2, 3, 4) else many
+
+
 def button(text, action, name="") -> QPushButton:
     result = QPushButton(text, objectName=name)
     result.clicked.connect(lambda: action())
@@ -82,6 +88,67 @@ class Slider(QSlider):
         event.ignore()
 
 
+class Scroll(QScrollArea):
+    """Прокручиваемый столбик карточек."""
+
+    def __init__(self, spacing=8):
+        super().__init__(widgetResizable=True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setFocusPolicy(Qt.NoFocus)
+        inner = QWidget(objectName="scroll")
+        self.box = QVBoxLayout(inner)
+        self.box.setContentsMargins(0, 0, 8, 0)
+        self.box.setSpacing(spacing)
+        self.box.setAlignment(Qt.AlignTop)
+        self.setWidget(inner)
+
+    def clear(self):
+        while self.box.count():
+            item = self.box.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+
+
+class Tile(Card):
+    """Одно крупное число с подписью."""
+
+    def __init__(self, title):
+        super().__init__()
+        self.box.setSpacing(2)
+        self.value = label("…", "value")
+        self.box.addWidget(self.value)
+        self.box.addWidget(label(title, "small"))
+
+
+class CardList(Scroll):
+    """Карточки, которые перерисовываются только при изменении данных и помнят, что раскрыто."""
+
+    def __init__(self):
+        super().__init__()
+        self.opened, self.shown = set(), None
+
+    def show_items(self, items: list):
+        """items: строки-заголовки разделов и словари с полем key и параметрами ItemCard."""
+        if items == self.shown:
+            return
+        self.shown = items
+        place = self.verticalScrollBar().value()
+        self.clear()
+        for item in items:
+            if isinstance(item, str):
+                self.box.addWidget(label(item, "section"))
+            elif "text" in item:
+                self.box.addWidget(label(item["text"], "muted", wrap=True))
+            else:
+                values = {k: v for k, v in item.items() if k != "key"}
+                card = ItemCard(**values, opened=item["key"] in self.opened)
+                card.toggled.connect(lambda on, k=item["key"]: self.opened.add(k) if on
+                                     else self.opened.discard(k))
+                self.box.addWidget(card)
+        self.verticalScrollBar().setValue(place)
+
+
 class StatusCard(Card):
     """Ответ на вопрос «всё ли в порядке?»."""
 
@@ -136,7 +203,7 @@ class ItemCard(QFrame):
     toggled = Signal(bool)
 
     def __init__(self, level, title, subtitle="", count=1, advice="", details="", path="",
-                 actions=(), opened=False):
+                 actions=(), opened=False, badge=""):
         super().__init__(objectName="click")
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -154,8 +221,9 @@ class ItemCard(QFrame):
         head = QHBoxLayout()
         head.addWidget(label(breakable(title), wrap=True), 1)
         if count > 1:
-            head.addWidget(label(f"{count} раз" if count % 10 not in (2, 3, 4) or 11 < count % 100 < 15
-                                 else f"{count} раза", "badge"), 0, Qt.AlignTop)
+            badge = f"{count} {plural(count, 'раз', 'раза', 'раз')}"
+        if badge:
+            head.addWidget(label(badge, "badge"), 0, Qt.AlignTop)
         body.addLayout(head)
         if subtitle:
             body.addWidget(label(subtitle, "small"))
@@ -198,28 +266,6 @@ class ItemCard(QFrame):
             self.toggle()
         else:
             super().keyPressEvent(event)
-
-
-class Scroll(QScrollArea):
-    """Прокручиваемый столбик карточек."""
-
-    def __init__(self, spacing=8):
-        super().__init__(widgetResizable=True)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setFocusPolicy(Qt.NoFocus)
-        inner = QWidget(objectName="scroll")
-        self.box = QVBoxLayout(inner)
-        self.box.setContentsMargins(0, 0, 8, 0)
-        self.box.setSpacing(spacing)
-        self.box.setAlignment(Qt.AlignTop)
-        self.setWidget(inner)
-
-    def clear(self):
-        while self.box.count():
-            item = self.box.takeAt(0)
-            if item.widget():
-                item.widget().hide()
-                item.widget().deleteLater()
 
 
 class EventList(Scroll):

@@ -1,7 +1,10 @@
 """Таблица с сортировкой и поиском, которая обновляется, не сбивая выделение."""
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
-from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableView
+from PySide6.QtGui import QColor, QPainter
+from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QStyledItemDelegate, QTableView
+
+from .style import ACCENT, CRITICAL, LINE, WARN
 
 
 class RowModel(QAbstractTableModel):
@@ -24,12 +27,18 @@ class RowModel(QAbstractTableModel):
         value = self.rows[self.keys[index.row()]][index.column()]
         if role == Qt.UserRole:  # для сортировки: числа как числа
             return value.lower() if isinstance(value, str) else value
-        return format(value, self.columns[index.column()][1])
+        shown = self.columns[index.column()][1]
+        return shown(value) if callable(shown) else format(value, shown)
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
             return self.columns[section][0]
         return None
+
+    def rename(self, column: int, title: str):
+        if self.columns[column][0] != title:
+            self.columns[column] = (title, *self.columns[column][1:])
+            self.headerDataChanged.emit(Qt.Horizontal, column, column)
 
     def update(self, rows: dict):
         for i in range(len(self.keys) - 1, -1, -1):
@@ -49,6 +58,29 @@ class RowModel(QAbstractTableModel):
             self.endInsertRows()
 
 
+class Bar(QStyledItemDelegate):
+    """Полоска под числом: сразу видно, кто занимает больше всех."""
+
+    def __init__(self, whole, parent=None):
+        super().__init__(parent)
+        self.whole = whole
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        share = min(1.0, (index.data(Qt.UserRole) or 0) / self.whole)
+        area = option.rect.adjusted(8, option.rect.height() - 7, -24, -4)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(LINE))
+        painter.drawRoundedRect(area, 1.5, 1.5)
+        if share > 0.004:
+            area.setWidth(max(3, int(area.width() * share)))
+            painter.setBrush(QColor(CRITICAL if share >= 0.9 else WARN if share >= 0.5 else ACCENT))
+            painter.drawRoundedRect(area, 1.5, 1.5)
+        painter.restore()
+
+
 class Table(QTableView):
     def __init__(self, columns, sort_column, order=Qt.AscendingOrder):
         super().__init__()
@@ -63,6 +95,7 @@ class Table(QTableView):
         self.sortByColumn(sort_column, order)
         self.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.horizontalHeader().setHighlightSections(False)
         self.verticalHeader().hide()
         self.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.setSelectionMode(QAbstractItemView.SingleSelection)

@@ -1,3 +1,4 @@
+import getpass
 import html
 import os
 import shutil
@@ -18,36 +19,26 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 from . import autostart
 from . import config as config_module
 from . import events as logic
+from . import help as help_texts
+from . import network, programs
 from .guard import DownloadGuard
 from .monitor import Event
 from .scanner import digest
 from .store import MAX_EVENTS, Store
 from .style import ACCENT, COLORS, STYLE, icon, pixmap
-from .tables import Table
-from .views import (Card, Elided, EventList, ItemCard, Scroll, Slider, StatusCard, breakable, button,
-                    label)
+from .tables import Bar, Table
+from .views import (Card, CardList, Elided, EventList, ItemCard, Scroll, Slider, StatusCard, Tile,
+                    breakable, button, label, plural)
 from .widgets import Chart, Pages, Ring
 from .worker import ScanWorker, Worker
 
-EVENTS, SCAN = 3, 4   # номера разделов
-HELP = """<h3>Что делает SysGuard</h3>
-<p>Следит за системой и предупреждает. Сам он ничего не удаляет и не завершает:
-процесс закроется, только если ты выберешь его в таблице и подтвердишь.</p>
-<h3>Уровни</h3>
-<p>На «Обзоре» видно, есть ли что-то, требующее внимания. «Просмотрено» убирает предупреждения оттуда,
-в «Событиях» они остаются.</p>
-<p><b>Серый</b>: к сведению. <b>Жёлтый</b>: стоит проверить. <b>Красный</b>: проверить сразу.</p>
-<h3>Что проверить при предупреждении</h3>
-<p><b>Процесс грузит CPU:</b> знакома ли программа? Сборка или игра это нормально.<br>
-<b>Изменился файл:</b> ты сам или обновление системы что-то меняли?<br>
-<b>Новый порт:</b> какая программа его открыла и нужна ли она?<br>
-<b>Подбор пароля:</b> отключи SSH, если он не нужен, или разреши вход только по ключу.</p>
-<h3>Ограничения</h3>
-<p>Раздел «Проверка» ищет вирусы через ClamAV, если он установлен. Чистый результат не даёт
-полной гарантии. Новые файлы в загрузках проверяются сами
-через несколько секунд, но не открывай файл раньше, чем появится результат в «Событиях». Изменения файлов, сделанные, пока он закрыт,
-он покажет при следующем запуске, а процессы, порты и входы за это время не увидит.
-Часть сведений о чужих процессах доступна только с правами администратора.</p>"""
+EVENTS, SCAN, HELP = 3, 4, 6   # номера разделов
+ME = getpass.getuser()
+def clear_box(box):
+    while box.count():
+        old = box.takeAt(0).widget()
+        old.hide()
+        old.deleteLater()
 
 
 def speed(value):
@@ -137,6 +128,8 @@ class Window(QMainWindow):
         self.nav.button(index).setChecked(True)
         if index == EVENTS:
             self.show_events()
+        elif index == HELP:
+            self.show_health()
         self.pages.go(index)
 
     def overview(self, box):
@@ -174,23 +167,118 @@ class Window(QMainWindow):
         box.setSpacing(10)
 
     def processes(self, box):
-        self.search = QLineEdit(placeholderText="Поиск по имени, пользователю или PID",
-                                clearButtonEnabled=True)
-        self.proc_table = Table([("PID", ""), ("Имя", ""), ("Пользователь", ""),
-                                 ("CPU %", ".0f"), ("Память %", ".1f")], 3, Qt.DescendingOrder)
+        box.addWidget(label("Что сейчас запущено и сколько занимает. Выбери строку, чтобы узнать больше.",
+                            "muted", wrap=True))
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.proc_view = QButtonGroup(self)
+        for index, name in enumerate(("Мои программы", "Вместе с системными", "Каждый процесс")):
+            chip = QPushButton(name, checkable=True, objectName="chip")
+            self.proc_view.addButton(chip, index)
+            row.addWidget(chip)
+        self.proc_view.button(0).setChecked(True)
+        self.proc_view.idClicked.connect(lambda _: self.show_tables())
+        self.search = QLineEdit(placeholderText="Найти программу", clearButtonEnabled=True)
+        row.addWidget(self.search, 1)
+        box.addLayout(row)
+        self.proc_table = Table([("Программа", ""), ("Что это", ""), ("Процессов", ""),
+                                 ("Процессор", lambda v: f"{v:.1f}%"), ("Память", programs.size)],
+                                3, Qt.DescendingOrder)
+        self.proc_table.setItemDelegateForColumn(3, Bar(100, self.proc_table))
+        self.proc_table.setItemDelegateForColumn(4, Bar(psutil.virtual_memory().total, self.proc_table))
+        self.proc_table.verticalHeader().setDefaultSectionSize(38)
+        self.proc_table.setToolTip("Процессор: доля всей мощности. Память программ из нескольких процессов "
+                                   "немного завышена: общая часть считается у каждого.")
         self.search.textChanged.connect(self.proc_table.proxy.setFilterFixedString)
-        self.kill_button = button("Завершить процесс", self.kill)
-        self.kill_button.setEnabled(False)
-        self.proc_table.selectionModel().selectionChanged.connect(
-            lambda *_: self.kill_button.setEnabled(self.proc_table.selected_key() is not None))
-        box.addWidget(self.search)
-        box.addWidget(self.proc_table)
-        box.addWidget(self.kill_button, 0, Qt.AlignRight)
+        self.proc_table.selectionModel().selectionChanged.connect(lambda *_: self.show_program())
+        box.addWidget(self.proc_table, 1)
+        self.members = {}
+        self.proc_card = Card(layout=QHBoxLayout)
+        texts = QVBoxLayout()
+        texts.setSpacing(3)
+        self.proc_title, self.proc_note = label(name="section"), label(name="small", wrap=True)
+        self.proc_path = Elided()
+        for item in (self.proc_title, self.proc_note, self.proc_path):
+            texts.addWidget(item)
+        self.proc_card.box.addLayout(texts, 1)
+        self.kill_button = button("Завершить", self.kill)
+        self.proc_card.box.addWidget(self.kill_button)
+        self.proc_card.hide()
+        box.addWidget(self.proc_card)
+
+    def show_program(self):
+        """Подробности о выбранной строке."""
+        program = self.members.get(self.proc_table.selected_key())
+        self.proc_card.setVisible(program is not None)
+        if program is None:
+            return
+        main = max(program.members, key=lambda p: p.get("rss", 0))
+        count = len(program.members)
+        self.proc_title.setText(f"{program.name}: {program.about[:1].lower() + program.about[1:]}")
+        note = [f"пользователь {program.user}",
+                f"PID {main['pid']}" if count == 1 else
+                f"{count} {plural(count, 'процесс', 'процесса', 'процессов')}",
+                f"работает с {time.strftime('%d.%m %H:%M', time.localtime(min(p['created'] for p in program.members)))}"]
+        mine = program.user == ME and program.name != programs.SELF
+        if not mine:
+            note.append("это сам SysGuard" if program.name == programs.SELF else
+                        "без прав администратора завершить нельзя")
+        self.proc_note.setText("  •  ".join(note))
+        try:
+            path = psutil.Process(main["pid"]).exe()
+        except psutil.Error:
+            path = ""
+        self.proc_path.set_full(path)
+        self.proc_path.setVisible(bool(path))
+        self.kill_button.setVisible(mine)
 
     def network(self, box):
-        box.addWidget(label("TCP-порты, которые сейчас кто-то слушает", "muted"))
-        self.port_table = Table([("Порт", ""), ("Адрес", ""), ("Программа", "")], 0)
-        box.addWidget(self.port_table)
+        box.addWidget(label("Какие программы пользуются интернетом и к каким можно подключиться снаружи.",
+                            "muted", wrap=True))
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self.net_tiles = [Tile(title) for title in ("Приём", "Отправка", "Программ в сети",
+                                                    "Доступно из сети")]
+        for tile in self.net_tiles:
+            row.addWidget(tile, 1)
+        box.addLayout(row)
+        self.net_list = CardList()
+        box.addWidget(self.net_list, 1)
+
+    def show_network(self):
+        ports, talks = network.describe(self.data["ports"]), self.data["talks"]
+        outside = [p for p in ports if not p.local]
+        for tile, value in zip(self.net_tiles, (speed(self.data["down"]), speed(self.data["up"]),
+                                                str(len(talks)), str(len(outside)))):
+            tile.value.setText(value)
+        items = ["Сейчас на связи"]
+        for name in sorted(talks, key=str.lower):
+            peers = sorted({ip for ip, _ in talks[name]})
+            near = [ip for ip in peers if network.address(ip).is_private]
+            places = [f"адресов в интернете: {len(peers) - len(near)}"] if len(peers) > len(near) else []
+            about = programs.KNOWN.get(name)
+            places += [f"устройств в домашней сети: {len(near)}"] if near else []
+            items.append({"key": ("talk", name), "level": "info", "title": name if name != "системные службы" else "Системные службы",
+                          "subtitle": "  •  ".join(([about] if about else []) + places),
+                          "details": "Адреса: " + ", ".join(peers[:20]) + (" и другие" if len(peers) > 20 else "")})
+        if not talks:
+            items.append({"text": "Сейчас никто не подключён к сети"})
+        for title, some, empty in (
+                ("Можно подключиться из сети", outside, "Таких программ нет, это хорошо"),
+                ("Доступно только с этого компьютера", [p for p in ports if p.local], "Таких программ нет")):
+            items.append(title)
+            for port in some:
+                advice = port.about or ("Принимает подключения других программ на этом компьютере." if port.local
+                                        else "Проверь, знакома ли тебе эта программа.")
+                if not port.local:
+                    advice += " Файрвол может закрывать этот порт снаружи, SysGuard этого не проверяет."
+                items.append({"key": ("port", port.port, port.program), "level": "ok" if port.local else "warn",
+                              "title": port.title, "subtitle": f"{port.program}  •  порт {port.port}",
+                              "badge": "только этот компьютер" if port.local else "доступен из сети",
+                              "advice": advice, "details": "Адреса: " + ", ".join(port.addresses)})
+            if not some:
+                items.append({"text": empty})
+        self.net_list.show_items(items)
 
     def event_page(self, box):
         row = QHBoxLayout()
@@ -383,10 +471,7 @@ class Window(QMainWindow):
         self.shown = shown
         self.hero.show_state(groups, self.state.get("scan"), self.scan is not None, now)
         self.nav.button(EVENTS).setText("  События" + (f"   ({len(groups)})" if groups else ""))
-        while self.recent_box.count():
-            old = self.recent_box.takeAt(0).widget()
-            old.hide()
-            old.deleteLater()
+        clear_box(self.recent_box)
         items = [g.last for g in groups] or [g.last for g in logic.group(self.events, by_day=False)]
         for event in items[:4]:
             line = Elided("")
@@ -513,10 +598,7 @@ class Window(QMainWindow):
         self.watch_button.setEnabled(False)
 
     def show_ignored(self):
-        while self.ignored_box.count():
-            old = self.ignored_box.takeAt(0).widget()
-            old.hide()
-            old.deleteLater()
+        clear_box(self.ignored_box)
         items = self.store.load_ignored()
         for index, item in enumerate(items):
             line = QWidget()
@@ -535,11 +617,61 @@ class Window(QMainWindow):
         self.show_ignored()
 
     def help_page(self, box):
-        page = Scroll()
-        card = Card()
-        card.box.addWidget(QLabel(HELP, wordWrap=True, alignment=Qt.AlignTop))
-        page.box.addWidget(card)
+        page = Scroll(12)
         box.addWidget(page, 1)
+        card = Card("С чего начать")
+        for number, (title, text) in enumerate(help_texts.STEPS, 1):
+            row = QHBoxLayout()
+            row.setSpacing(14)
+            circle = label(str(number), "step")
+            circle.setFixedSize(30, 30)
+            circle.setAlignment(Qt.AlignCenter)
+            row.addWidget(circle, 0, Qt.AlignTop)
+            texts = QVBoxLayout()
+            texts.setSpacing(2)
+            texts.addWidget(label(title))
+            texts.addWidget(label(text, "muted", wrap=True))
+            row.addLayout(texts, 1)
+            card.box.addLayout(row)
+        page.box.addWidget(card)
+
+        page.box.addWidget(label("Состояние защиты", "section"))
+        self.health_box = QVBoxLayout()
+        self.health_box.setSpacing(8)
+        page.box.addLayout(self.health_box)
+
+        card = Card("Что значат цвета")
+        for level, name, text in help_texts.COLORS:
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            dot = QFrame()
+            dot.setFixedSize(12, 12)
+            dot.setStyleSheet(f"background: {COLORS[level]}; border-radius: 6px;")
+            title = label(name)
+            title.setFixedWidth(80)
+            row.addWidget(dot)
+            row.addWidget(title)
+            row.addWidget(label(text, "muted"), 1)
+            card.box.addLayout(row)
+        page.box.addWidget(card)
+
+        page.box.addWidget(label("Частые вопросы", "section"))
+        for question, answer in help_texts.QUESTIONS:
+            page.box.addWidget(ItemCard("info", question, advice=answer))
+
+    def show_health(self):
+        clear_box(self.health_box)
+        items = help_texts.health(self.config, self.worker.logins.status)
+        good = [item for item in items if item["level"] == "ok"]
+        for item in items:
+            if item["level"] != "ok":
+                self.health_box.addWidget(ItemCard(item["level"], item["title"], advice=item["advice"],
+                                                   opened=True))
+        if good:
+            self.health_box.addWidget(ItemCard(
+                "ok", "Всё настроено" if len(good) == len(items) else
+                f"Работает: {len(good)} из {len(items)}", advice="\n".join("✓  " + i["title"] for i in good),
+                opened=True))
 
     def refresh(self, data, events):
         for event in events:
@@ -562,35 +694,50 @@ class Window(QMainWindow):
             self.show_tables()
 
     def show_tables(self):
-        self.proc_table.refresh({(p["pid"], p["created"]): (
-            p["pid"], p["name"], p["user"], p["cpu"], p["ram"]) for p in self.data["procs"]})
-        self.port_table.refresh({(ip, port): (port, ip, name)
-                                 for (ip, port), name in self.data["ports"].items()})
+        if not self.data:
+            return
+        view, procs, cores = self.proc_view.checkedId(), self.data["procs"], os.cpu_count() or 1
+        self.proc_table.source.rename(2, "PID" if view == 2 else "Процессов")
+        if view == 2:
+            self.members = {(p["pid"], p["created"]): programs.Program(
+                programs.title(p) if p["own"] else p["name"], p["user"], programs.about(p, ME),
+                p["cpu"] / cores, p["rss"], [p]) for p in procs}
+        else:
+            self.members = {key: program for key, program in programs.group(procs, ME, cores).items()
+                            if view == 1 or program.user == ME}
+        self.proc_table.refresh({key: (p.name, p.about, p.members[0]["pid"] if view == 2 else len(p.members),
+                                       p.cpu, p.memory) for key, p in self.members.items()})
+        self.show_network()
 
     def kill(self):
-        key = self.proc_table.selected_key()
-        if key is None:
+        program = self.members.get(self.proc_table.selected_key())
+        if program is None:
             return
-        pid, created = key
-        name = self.proc_table.source.rows[key][1]
-        if pid == os.getpid():
-            QMessageBox.information(self, "SysGuard", "Это сам SysGuard. Используй кнопку «Выйти».")
-            return
-        answer = QMessageBox.question(
-            self, "Завершить процесс?",
-            f"Завершить {name} (PID {pid})?\nНесохранённые данные в нём могут пропасть.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        count = len(program.members)
+        text = f"Завершить {program.name}"
+        text += "?" if count == 1 else f" ({count} {plural(count, 'процесс', 'процесса', 'процессов')})?"
+        text += "\nНесохранённые данные могут пропасть."
+        if program.name in programs.ESSENTIAL:
+            text += "\n\nОсторожно: это часть рабочего стола. Скорее всего, закроются все окна и сеанс."
+        answer = QMessageBox.question(self, "Завершить программу?", text,
+                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
-        try:
-            process = psutil.Process(pid)
-            if process.create_time() != created:  # PID уже достался другой программе
-                raise psutil.NoSuchProcess(pid)
-            process.terminate()
-        except psutil.NoSuchProcess:
-            QMessageBox.information(self, "SysGuard", "Процесс уже завершился.")
-        except psutil.AccessDenied:
-            QMessageBox.warning(self, "SysGuard", "Нет прав: это процесс другого пользователя.")
+        done = denied = 0
+        for member in program.members:
+            try:
+                process = psutil.Process(member["pid"])
+                if process.create_time() == member["created"]:  # иначе PID уже у другой программы
+                    process.terminate()
+                    done += 1
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                denied += 1
+        if denied:
+            QMessageBox.warning(self, "SysGuard", f"Не хватило прав завершить процессов: {denied}")
+        elif not done:
+            QMessageBox.information(self, "SysGuard", "Программа уже завершилась.")
 
     def add_event(self, event):
         self.events.append(event)

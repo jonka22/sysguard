@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import psutil
 
-from . import packages
+from . import network, packages
 
 FAILED_LOGIN = re.compile(r"Failed \S+ for (?:invalid user )?.* from (\S+) port \d+")
 MAX_FILES = 2000   # на каждую отслеживаемую папку
@@ -98,22 +98,6 @@ def network_bytes() -> tuple[int, int]:
     return sum(c.bytes_recv for c in used), sum(c.bytes_sent for c in used)
 
 
-def listening_ports() -> dict:
-    """{(адрес, порт): имя процесса}"""
-    ports = {}
-    for conn in psutil.net_connections(kind="tcp"):
-        if conn.status != psutil.CONN_LISTEN:
-            continue
-        name = "неизвестно"
-        if conn.pid:
-            try:
-                name = psutil.Process(conn.pid).name()
-            except psutil.Error:
-                pass
-        ports[(conn.laddr.ip, conn.laddr.port)] = name
-    return ports
-
-
 class Monitor:
     def __init__(self, config: dict, store=None):
         self.config = config
@@ -123,6 +107,7 @@ class Monitor:
         self.offline = self.files is not None  # первая проверка сравнивает с прошлым запуском
         self.truncated = set()
         self.ports = None
+        self.talks = {}
         self.traffic = None
         self.failures = defaultdict(deque)
         self.flagged = set()
@@ -240,19 +225,22 @@ class Monitor:
         now = time.time()
         procs = []
         for proc in psutil.process_iter(["pid", "name", "username", "cpu_percent",
-                                         "memory_percent", "create_time", "ppid"]):
+                                         "memory_info", "create_time", "ppid"]):
             info = proc.info
             procs.append({"pid": info["pid"], "created": info["create_time"],
+                          "kernel": 2 in (info["pid"], info["ppid"]),
                           "own": os.getpid() in (info["pid"], info["ppid"]),
                           "name": info["name"] or "?", "user": info["username"] or "?",
-                          "cpu": info["cpu_percent"] or 0.0, "ram": info["memory_percent"] or 0.0})
+                          "cpu": info["cpu_percent"] or 0.0,
+                          "rss": info["memory_info"].rss if info["memory_info"] else 0})
         cpu = psutil.cpu_percent()
         disk = psutil.disk_usage("/").percent
         ram = psutil.virtual_memory().percent
         own = sum(p["cpu"] for p in procs if p["own"]) / (os.cpu_count() or 1)
         self.check_resources(max(0.0, cpu - own), ram, procs, now, disk)
         try:
-            self.check_ports(listening_ports(), now)
+            ports, self.talks = network.read()
+            self.check_ports(ports, now)
         except psutil.AccessDenied:
             pass
         if now - self._last_files >= 3 and not self.updating(now):
@@ -263,5 +251,5 @@ class Monitor:
             self.check_truncated(truncated, now)
         down, up = self.speed(network_bytes(), now)
         return {"cpu": cpu, "ram": ram, "disk": disk, "down": down, "up": up,
-                "procs": procs, "ports": dict(self.ports or {}),
+                "procs": procs, "ports": dict(self.ports or {}), "talks": self.talks,
                 "files": len(self.files or {})}
