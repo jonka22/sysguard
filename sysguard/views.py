@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QScroll
                                QSlider, QVBoxLayout, QWidget)
 
 from . import events as logic
-from .style import ACCENT, COLORS, CRITICAL, OK, WARN, pixmap
+from .style import C, pixmap
 
 
 def label(text="", name="", wrap=False) -> QLabel:
@@ -20,10 +20,18 @@ def label(text="", name="", wrap=False) -> QLabel:
     return QLabel(text, objectName=name, wordWrap=wrap, textFormat=Qt.PlainText)
 
 
-def breakable(text: str) -> str:
-    """Разрешает перенос длинных путей невидимыми пробелами. Только для показа."""
+def marked(widget, level):
+    """Цвет уровня берётся из таблицы стилей, поэтому меняется вместе с темой."""
+    widget.setProperty("level", level)
+    return widget
+
+
+def breakable(text: str, mark="\u200b") -> str:
+    """Разрешает перенос длинных путей невидимыми пробелами. Только для показа.
+
+    С пустым mark лишь заменяет символы, которые нельзя вывести."""
     text = text.encode("utf-8", "replace").decode()
-    return re.sub(r"([/_.\-])", "\\1\u200b", text)
+    return re.sub(r"([/_.\-])", "\\1" + mark, text)
 
 
 def plural(number: int, one: str, few: str, many: str) -> str:
@@ -173,12 +181,12 @@ class StatusCard(Card):
     def show_state(self, groups, scan, scanning, now):
         if groups:
             critical = any(g.last.level == "critical" for g in groups)
-            color, name = (CRITICAL if critical else WARN), "alert"
+            color, name = (C.CRITICAL if critical else C.WARN), "alert"
             heading = f"Нужно внимание: {len(groups)}"
         elif scan:
-            color, name, heading = OK, "ok", "Замечаний нет"
+            color, name, heading = C.OK, "ok", "Замечаний нет"
         else:
-            color, name, heading = ACCENT, "unknown", "Наблюдение включено"
+            color, name, heading = C.ACCENT, "unknown", "Наблюдение включено"
         if scanning:
             note = "Идёт проверка…"
         elif not scan:
@@ -211,9 +219,8 @@ class ItemCard(QFrame):
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 11, 16, 11)
         row.setSpacing(12)
-        stripe = QFrame()
+        stripe = marked(QFrame(objectName="stripe"), level)
         stripe.setFixedWidth(4)
-        stripe.setStyleSheet(f"background: {COLORS[level]}; border-radius: 2px;")
         row.addWidget(stripe)
         body = QVBoxLayout()
         body.setSpacing(4)
@@ -273,8 +280,9 @@ class EventList(Scroll):
 
     LIMIT = 100
 
-    def __init__(self):
+    def __init__(self, actions=lambda event: ()):
         super().__init__()
+        self.actions = actions  # кнопки для события
         self.opened = set()
 
     def show_events(self, events, empty="Событий пока нет"):
@@ -300,6 +308,6 @@ class EventList(Scroll):
         details = "Когда: " + ", ".join(clock[:12]) + (" и раньше" if count > 12 else "") if count > 1 else ""
         name = (day, logic.key(event))
         card = ItemCard(event.level, event.text, f"{event.category}  •  {clock[0]}", count,
-                        logic.advice(event.text), details, group.path, opened=name in self.opened)
+                        logic.advice(event.text), details, group.path, self.actions(event), opened=name in self.opened)
         card.toggled.connect(lambda on: self.opened.add(name) if on else self.opened.discard(name))
         return card

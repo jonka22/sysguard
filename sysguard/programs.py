@@ -69,5 +69,7 @@ def group(procs: list[dict], me: str, cores: int) -> dict:
 
 
 def size(value: float) -> str:
+    if 0 < value < 1024 ** 2:
+        return f"{max(1, value / 1024):.0f} КБ"
     value /= 1024 ** 2
     return f"{value:.0f} МБ" if value < 1000 else f"{value / 1024:.1f} ГБ"

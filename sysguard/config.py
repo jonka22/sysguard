@@ -15,12 +15,15 @@ DEFAULTS = {
     "login_limit": 5,     # неудачных входов с одного адреса за минуту
     "notify": True,
     "guard": True,        # проверять новые файлы в загрузках
+    "theme": "dark",      # dark, light, system
+    "schedule": "weekly",  # off, daily, weekly, monthly
     "background": True,   # закрытие окна не останавливает наблюдение
     "watch": ["~/.bashrc", "~/.bash_profile", "~/.profile", "~/.ssh",
               "~/.config/autostart", "~/.config/systemd/user",
               "/etc/passwd", "/etc/shadow", "/etc/sudoers", "/etc/sudoers.d", "/etc/hosts",
               "/etc/ssh", "/etc/crontab", "/etc/cron.d", "/etc/systemd/system"],
 }
+CHOICES = {"theme": ("dark", "light", "system"), "schedule": ("off", "daily", "weekly", "monthly")}
 
 
 def load(path: Path = PATH) -> dict:
@@ -33,6 +36,9 @@ def load(path: Path = PATH) -> dict:
         for key, default in DEFAULTS.items():
             if key in saved and type(saved[key]) is type(default):
                 config[key] = saved[key]
+    for key, allowed in CHOICES.items():
+        if config[key] not in allowed:
+            config[key] = DEFAULTS[key]
     return config
 
 

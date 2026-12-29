@@ -83,10 +83,10 @@ class ScanWorker(QThread):
     found = Signal(object)
     ended = Signal(bool)  # True, если проверка дошла до конца
 
-    def __init__(self, targets: list[str], quick: bool, cache_path, ignored=()):
+    def __init__(self, targets: list[str], quick: bool, cache_path, ignored=(), skip=None):
         super().__init__()
         self.scanner = Scanner(targets, lambda text, detail="": self.progress.emit(text, detail), quick,
-                               cache_path, ignored, self.amount.emit)
+                               cache_path, ignored, skip, self.amount.emit)
 
     def run(self):
         try:

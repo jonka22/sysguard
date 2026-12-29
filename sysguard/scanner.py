@@ -65,11 +65,12 @@ class Cancelled(Exception):
 
 class Scanner:
     def __init__(self, targets: list[str], progress=lambda text, detail="": None,
-                 quick: bool = False, cache_path=None, ignored=(), amount=lambda *numbers: None):
+                 quick: bool = False, cache_path=None, ignored=(), skip=None, amount=lambda *numbers: None):
         self.targets = targets
         self.progress = progress
         self.cancelled = threading.Event()
         self.quick = quick
+        self.skip = str(skip) if skip else None  # папка карантина
         self.amount = amount  # (процент, проверено, всего)
         self.ignored = {(item["threat"], item["sha256"]) for item in ignored}
         self.cache_path = cache_path
@@ -311,7 +312,8 @@ class Scanner:
             for root, folders, names in os.walk(target):
                 if self.cancelled.is_set():
                     raise Cancelled
-                folders[:] = [f for f in folders if self.same_device(os.path.join(root, f), device)]
+                folders[:] = [f for f in folders if os.path.join(root, f) != self.skip
+                              and self.same_device(os.path.join(root, f), device)]
                 for name in names:
                     consider(os.path.join(root, name))
         return files, skipped

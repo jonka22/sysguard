@@ -1,6 +1,7 @@
 import getpass
 import html
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -8,7 +9,7 @@ import sys
 import time
 
 import psutil
-from PySide6.QtCore import QStandardPaths, QTimer, Qt
+from PySide6.QtCore import QEvent, QStandardPaths, QTimer, Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame,
@@ -23,17 +24,20 @@ from . import help as help_texts
 from . import network, programs
 from .guard import DownloadGuard
 from .monitor import Event
+from .quarantine import Quarantine, QuarantineError
 from .scanner import digest
+from .schedule import Schedule
 from .store import MAX_EVENTS, Store
-from .style import ACCENT, COLORS, STYLE, icon, pixmap
+from .style import C, icon, pixmap, sheet, system_dark, use
 from .tables import Bar, Table
 from .views import (Card, CardList, Elided, EventList, ItemCard, Scroll, Slider, StatusCard, Tile,
-                    breakable, button, label, plural)
+                    breakable, button, label, marked, plural)
 from .widgets import Chart, Pages, Ring
 from .worker import ScanWorker, Worker
 
 EVENTS, SCAN, HELP = 3, 4, 6   # номера разделов
 ME = getpass.getuser()
+THREAT = re.compile(r"(?:Возможная|Найдена) угроза (\S+): (/.+)")
 def clear_box(box):
     while box.count():
         old = box.takeAt(0).widget()
@@ -62,7 +66,10 @@ class Window(QMainWindow):
         self.state = store.load_state()
         self.events = store.load_events()
         self.quitting = self.told = False
+        self.quarantine = Quarantine(store.quarantine_path)
+        self.schedule = Schedule()
         self.scan = None
+        self.scheduled = False   # идёт проверка по расписанию
         self.findings = []
         self.data = {}
         self.shown = None        # что сейчас на карточке состояния
@@ -79,9 +86,9 @@ class Window(QMainWindow):
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(12, 18, 12, 14)
         logo = QHBoxLayout()
-        picture = QLabel(pixmap=pixmap("shield", ACCENT, 28))
+        self.logo = QLabel()
         logo.addSpacing(8)
-        logo.addWidget(picture)
+        logo.addWidget(self.logo)
         logo.addWidget(label("SysGuard", "logo"), 1)
         side.addLayout(logo)
         side.addSpacing(16)
@@ -91,8 +98,10 @@ class Window(QMainWindow):
                     ("Сеть", "network", self.network), ("События", "events", self.event_page),
                     ("Проверка", "scan", self.scan_page), ("Настройки", "settings", self.settings),
                     ("Помощь", "help", self.help_page)]
+        self.icons = []   # (кнопка, значок): перерисовываются при смене темы
         for index, (name, picture, builder) in enumerate(builders):
-            item = QPushButton(icon(picture), "  " + name, checkable=True)
+            item = QPushButton("  " + name, checkable=True)
+            self.icons.append((item, picture))
             self.nav.addButton(item, index)
             side.addWidget(item)
             page = QWidget(objectName="page")
@@ -104,7 +113,8 @@ class Window(QMainWindow):
             builder(box)
             self.pages.addWidget(page)
         side.addStretch()
-        leave = QPushButton(icon("exit"), "  Выйти")
+        leave = QPushButton("  Выйти")
+        self.icons.append((leave, "exit"))
         leave.clicked.connect(self.quit)
         side.addWidget(leave)
         self.nav.button(0).setChecked(True)
@@ -114,7 +124,13 @@ class Window(QMainWindow):
         self.setCentralWidget(root)
 
         self.make_tray()
+        self.dark = None
+        self.apply_theme()
+        if "watching_since" not in self.state:  # отсюда считается срок первой проверки по расписанию
+            self.state["watching_since"] = time.time()
+            store.save_state(self.state)
         self.show_last_scan()
+        self.show_quarantine()
         self.update_status()
         self.worker = Worker(config, store)
         self.login_status.setText("Входы: " + self.worker.logins.status)
@@ -293,7 +309,7 @@ class Window(QMainWindow):
         row.addStretch()
         row.addWidget(button("Очистить", self.clear_events))
         box.addLayout(row)
-        self.event_list = EventList()
+        self.event_list = EventList(self.event_actions)
         box.addWidget(self.event_list, 1)
 
     def show_events(self):
@@ -304,7 +320,7 @@ class Window(QMainWindow):
 
     def scan_page(self, box):
         box.addWidget(label("Ищет вирусы, подменённые системные файлы, подозрительный автозапуск и "
-                            "слабые настройки. Ничего не удаляет и не меняет.", "muted", wrap=True))
+                            "слабые настройки. Без твоего решения ничего не удаляет и не меняет.", "muted", wrap=True))
         card = Card()
         row = QHBoxLayout()
         self.scan_scope = QComboBox()
@@ -322,8 +338,22 @@ class Window(QMainWindow):
         for item in (self.scan_status, self.scan_bar, self.scan_path):
             card.box.addWidget(item)
         box.addWidget(card)
-        self.scan_list = Scroll()
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.scan_view = QButtonGroup(self)
+        for index, name in enumerate(("Результаты", "Карантин")):
+            chip = QPushButton(name, checkable=True, objectName="chip")
+            self.scan_view.addButton(chip, index)
+            row.addWidget(chip)
+        row.addStretch()
+        box.addLayout(row)
+        self.scan_view.button(0).setChecked(True)
+        self.scan_list, self.quarantine_list = Scroll(), Scroll()
+        self.quarantine_list.hide()
+        self.scan_view.idClicked.connect(lambda i: (self.scan_list.setVisible(i == 0),
+                                                    self.quarantine_list.setVisible(i == 1)))
         box.addWidget(self.scan_list, 1)
+        box.addWidget(self.quarantine_list, 1)
 
     def scan_targets(self):
         home = os.path.expanduser("~")
@@ -332,6 +362,11 @@ class Window(QMainWindow):
         if self.scan_scope.currentIndex() == 2:
             folder = QFileDialog.getExistingDirectory(self, "Что проверить?", home)
             return [folder] if folder else None
+        return self.quick_targets()
+
+    @staticmethod
+    def quick_targets():
+        home = os.path.expanduser("~")
         places = [QStandardPaths.writableLocation(place) for place in
                   (QStandardPaths.DownloadLocation, QStandardPaths.DesktopLocation)]
         places = [p for p in places if os.path.normpath(p) != home]  # иначе проверился бы весь дом
@@ -352,8 +387,12 @@ class Window(QMainWindow):
             self.scan.scanner.cancel()
             return
         targets = self.scan_targets()
-        if targets is None:
-            return
+        if targets is not None:
+            self.start_scan(targets, self.scan_scope.currentIndex() == 0)
+
+    def start_scan(self, targets, quick, scheduled=False):
+        self.scheduled = scheduled
+        self.scan_view.button(0).click()
         self.findings = []
         self.scan_started = time.time()
         self.show_findings()
@@ -362,8 +401,8 @@ class Window(QMainWindow):
         self.scan_bar.setRange(0, 0)  # сколько займут проверки системы, заранее неизвестно
         self.scan_bar.show()
         self.scan_path.show()
-        self.scan = ScanWorker(targets, self.scan_scope.currentIndex() == 0,
-                               self.store.scan_cache_path, self.store.load_ignored())
+        self.scan = ScanWorker(targets, quick, self.store.scan_cache_path, self.store.load_ignored(),
+                               self.store.quarantine_path)
         self.scan.progress.connect(self.scan_progress)
         self.scan.amount.connect(self.scan_amount)
         self.scan.found.connect(self.scan_found)
@@ -390,7 +429,8 @@ class Window(QMainWindow):
         self.scan_list.clear()
         order = ("critical", "warn", "info")  # самое важное сверху
         for item in sorted(self.findings, key=lambda f: order.index(f["level"]))[:300]:
-            actions = [("Это не угроза", lambda f=item: self.ignore(f))] if item["threat"] else []
+            actions = [("В карантин", lambda f=item: self.isolate(f["path"], f["threat"])),
+                       ("Это не угроза", lambda f=item: self.ignore(f))] if item["threat"] else []
             self.scan_list.box.addWidget(ItemCard(
                 item["level"], item["title"], advice=item["advice"], path=item["path"],
                 actions=actions, opened=item["level"] != "info"))
@@ -409,7 +449,8 @@ class Window(QMainWindow):
                                   "remaining": remaining, "findings": self.findings[:300]}
             self.store.save_state(self.state)
             self.show_last_scan()
-            if self.config["notify"]:
+            important = any(f["level"] != "info" for f in self.findings)
+            if self.config["notify"] and (important or not self.scheduled):  # по расписанию без шума
                 notify(self.scan_status.text())
         else:
             self.scan_status.setText("Проверка остановлена. Уже проверенные файлы запомнены.")
@@ -445,7 +486,7 @@ class Window(QMainWindow):
                  "path": path.encode("utf-8", "replace").decode()}])
         else:
             QMessageBox.information(self, "SysGuard", "Файл не прочитать: возможно, он уже удалён.")
-        self.state["resolved"] = (self.state.get("resolved", []) + [finding["title"]])[-200:]
+        self.resolve(finding["title"])
         self.findings = [f for f in self.findings if f is not finding]
         if self.state.get("scan") and not self.scan:
             self.state["scan"]["findings"] = self.findings
@@ -455,6 +496,135 @@ class Window(QMainWindow):
         self.store.save_state(self.state)
         self.show_ignored()
         self.update_status(force=True)
+
+    def event_actions(self, event):
+        """Кнопки у события об угрозе, пока файл на месте."""
+        match = THREAT.match(event.text)
+        if not match or not os.path.lexists(match[2]):
+            return ()
+        return (("В карантин", lambda: self.isolate(match[2], match[1])),)
+
+    def isolate(self, path, threat):
+        answer = QMessageBox.question(
+            self, "Убрать в карантин?",
+            f"Убрать этот файл в карантин?\n\n{breakable(path)}\n\nЕго нельзя будет открыть или запустить. "
+            "Вернуть или удалить можно в разделе «Проверка», «Карантин». Если это часть программы или "
+            "игры, она может перестать работать.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            self.quarantine.add(path, threat)
+        except QuarantineError as error:
+            QMessageBox.warning(self, "SysGuard", str(error))
+        else:
+            self.record(Event(time.time(), "info", "Проверка", f"Файл убран в карантин: {breakable(path, '')}"))
+        self.drop_missing()
+        self.show_quarantine()
+        self.show_events()
+        self.update_status(force=True)
+
+    def drop_missing(self):
+        """Убирает из результатов угрозы, файлов которых больше нет на месте."""
+        left = [f for f in self.findings if not f["threat"] or os.path.lexists(f["path"])]
+        if len(left) == len(self.findings):
+            return
+        self.findings = left
+        if self.state.get("scan") and not self.scan:
+            self.state["scan"]["findings"] = left
+            self.store.save_state(self.state)
+            self.show_last_scan()
+        else:
+            self.show_findings()
+
+    def show_quarantine(self):
+        self.quarantine_list.clear()
+        box = self.quarantine_list.box
+        try:
+            items = self.quarantine.items()
+        except QuarantineError as error:
+            items = []
+            box.addWidget(label(breakable(str(error)), "muted", wrap=True))
+        else:
+            box.addWidget(label("Файлы отсюда нельзя открыть или запустить. Сами они не удаляются."
+                                if items else "Карантин пуст", "muted", wrap=True))
+        self.scan_view.button(1).setText("Карантин" + (f" ({len(items)})" if items else ""))
+        for item in items:
+            path = breakable(self.quarantine.path(item), "")
+            box.addWidget(ItemCard(
+                "ok", os.path.basename(path), f"{item['threat']}  •  {logic.ago(item['time'], time.time())}  •  "
+                f"{programs.size(item['size'])}", details=f"Лежал здесь: {path}",
+                actions=[("Вернуть на место", lambda i=item: self.release(i)),
+                         ("Удалить навсегда", lambda i=item: self.destroy(i))], opened=True))
+
+    def release(self, item):
+        answer = QMessageBox.question(
+            self, "Вернуть файл?",
+            f"Вернуть файл на место и больше не считать его угрозой?\n\n{breakable(self.quarantine.path(item))}"
+            f"\n\nАнтивирус определил его как {item['threat']}. Возвращай, только если уверен в файле.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            path = self.quarantine.restore(item)
+        except QuarantineError as error:
+            QMessageBox.warning(self, "SysGuard", str(error))
+        else:
+            path = breakable(path, "")
+            if item["sha256"]:
+                self.store.save_ignored(self.store.load_ignored() + [
+                    {"threat": item["threat"], "sha256": item["sha256"], "path": path}])
+            # Прежнее предупреждение об этом файле снова стало бы действующим
+            self.resolve(f"Возможная угроза {item['threat']}: {path}")
+            self.record(Event(time.time(), "info", "Проверка", f"Файл возвращён из карантина: {path}"))
+            self.show_ignored()
+        self.show_quarantine()
+        self.update_status(force=True)
+
+    def destroy(self, item):
+        answer = QMessageBox.question(
+            self, "Удалить навсегда?",
+            f"Удалить файл навсегда? Вернуть его будет нельзя.\n\n{breakable(self.quarantine.path(item))}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            self.quarantine.delete(item)
+        except QuarantineError as error:
+            QMessageBox.warning(self, "SysGuard", str(error))
+        self.show_quarantine()
+
+    def resolve(self, text):
+        self.state["resolved"] = (self.state.get("resolved", []) + [text])[-200:]
+        self.store.save_state(self.state)
+
+    def apply_theme(self):
+        choice = self.config["theme"]
+        dark = system_dark() if choice == "system" else choice != "light"
+        if dark == self.dark:
+            return
+        self.dark = dark
+        use(dark)
+        QApplication.instance().setStyleSheet(sheet())
+        for item, name in self.icons:
+            item.setIcon(icon(name))
+        self.logo.setPixmap(pixmap("shield", C.ACCENT, 28))
+        self.update_status(force=True)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        # Тема рабочего стола могла смениться, пока окно было неактивно
+        if (event.type() == QEvent.ActivationChange and self.isActiveWindow()
+                and self.config["theme"] == "system"):
+            QTimer.singleShot(0, self.apply_theme)
+
+    def check_schedule(self, cpu):
+        now = time.time()
+        last = max((self.state.get("scan") or {}).get("ended", 0), self.state["watching_since"])
+        battery = psutil.sensors_battery()
+        on_battery = battery is not None and battery.power_plugged is False
+        if self.schedule.ready(self.config["schedule"], last, now, cpu, on_battery) and not self.scan:
+            self.start_scan(self.quick_targets(), True, scheduled=True)
 
     def mark_seen(self):
         self.state["seen"] = time.time()
@@ -474,10 +644,9 @@ class Window(QMainWindow):
         clear_box(self.recent_box)
         items = [g.last for g in groups] or [g.last for g in logic.group(self.events, by_day=False)]
         for event in items[:4]:
-            line = Elided("")
+            line = marked(Elided("line"), event.level if groups else "")  # просмотренное не пугает цветом
             line.set_full(event.text.replace(logic.OFFLINE, ""))
             line.setToolTip(breakable(event.text))
-            line.setStyleSheet(f"color: {COLORS[event.level]};" if groups else "")  # просмотренное не пугает цветом
             self.recent_box.addWidget(line)
             self.recent_box.addWidget(label(f"{event.category}  •  {logic.ago(event.time, now)}", "small"))
         if not items:
@@ -523,8 +692,18 @@ class Window(QMainWindow):
         card.box.addWidget(self.autostart_box)
         page.box.addWidget(card)
 
+        card = Card("Внешний вид")
+        self.chooser(card, "Тема", "theme", (("dark", "Тёмная"), ("light", "Светлая"),
+                                             ("system", "Как в системе")), self.apply_theme)
+        page.box.addWidget(card)
+
         card = Card("Проверка на вирусы")
         self.checkbox(card, "Проверять новые файлы в загрузках", "guard")
+        self.chooser(card, "Быстрая проверка по расписанию", "schedule",
+                     (("off", "Выключена"), ("daily", "Каждый день"), ("weekly", "Раз в неделю"),
+                      ("monthly", "Раз в месяц")))
+        card.box.addWidget(label("Начнётся сама, когда компьютер несколько минут не занят и стоит на зарядке.",
+                                 "small", wrap=True))
         card.box.addWidget(label("Файлы, которые ты признал безопасными:", "muted"))
         self.ignored_box = QVBoxLayout()
         card.box.addLayout(self.ignored_box)
@@ -572,6 +751,17 @@ class Window(QMainWindow):
         item = QCheckBox(title, checked=self.config[key])
         item.toggled.connect(lambda on: self.change(key, on))
         card.box.addWidget(item)
+
+    def chooser(self, card, title, key, options, after=lambda: None):
+        row, group = QHBoxLayout(), QButtonGroup(self)
+        row.setSpacing(8)
+        row.addWidget(label(title), 1)
+        for value, name in options:
+            chip = QPushButton(name, checkable=True, objectName="chip", checked=self.config[key] == value)
+            chip.clicked.connect(lambda _, v=value: (self.change(key, v), after()))
+            group.addButton(chip)
+            row.addWidget(chip)
+        card.box.addLayout(row)
 
     def change(self, key, value):
         self.config[key] = value
@@ -644,9 +834,8 @@ class Window(QMainWindow):
         for level, name, text in help_texts.COLORS:
             row = QHBoxLayout()
             row.setSpacing(12)
-            dot = QFrame()
+            dot = marked(QFrame(objectName="dot"), level)
             dot.setFixedSize(12, 12)
-            dot.setStyleSheet(f"background: {COLORS[level]}; border-radius: 6px;")
             title = label(name)
             title.setFixedWidth(80)
             row.addWidget(dot)
@@ -687,6 +876,7 @@ class Window(QMainWindow):
             ring.set_value(data[key])
         self.chart.push(data["cpu"], data["ram"])
         self.net_chart.push(data["down"], data["up"])
+        self.check_schedule(data["cpu"])
         self.guard_status.setText("Загрузки: " + self.guard.status)
         self.status.setText(f"Под наблюдением: {data['files']} файлов, "
                             f"{len(data['ports'])} открытых портов")
@@ -758,7 +948,7 @@ class Window(QMainWindow):
         self.update_status(force=True)
 
     def make_tray(self):
-        image = QIcon.fromTheme("security-high", QIcon(pixmap("shield", ACCENT, 64)))
+        image = QIcon.fromTheme("security-high", QIcon(pixmap("shield", C.ACCENT, 64)))
         self.setWindowIcon(image)
         self.tray = QSystemTrayIcon(image, self, toolTip="SysGuard")
         self.tray_menu = QMenu(self)
@@ -811,7 +1001,6 @@ def main():
     app.setApplicationName("SysGuard")
     app.setDesktopFileName("sysguard")
     app.setQuitOnLastWindowClosed(False)
-    app.setStyleSheet(STYLE)
 
     folder = QStandardPaths.writableLocation(QStandardPaths.RuntimeLocation)
     name = os.path.join(folder, "sysguard.sock")

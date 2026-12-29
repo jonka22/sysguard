@@ -4,7 +4,7 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyMod
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QStyledItemDelegate, QTableView
 
-from .style import ACCENT, CRITICAL, LINE, WARN
+from .style import C
 
 
 class RowModel(QAbstractTableModel):
@@ -72,11 +72,11 @@ class Bar(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(LINE))
+        painter.setBrush(QColor(C.LINE))
         painter.drawRoundedRect(area, 1.5, 1.5)
         if share > 0.004:
             area.setWidth(max(3, int(area.width() * share)))
-            painter.setBrush(QColor(CRITICAL if share >= 0.9 else WARN if share >= 0.5 else ACCENT))
+            painter.setBrush(QColor(C.CRITICAL if share >= 0.9 else C.WARN if share >= 0.5 else C.ACCENT))
             painter.drawRoundedRect(area, 1.5, 1.5)
         painter.restore()
 

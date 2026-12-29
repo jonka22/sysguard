@@ -46,4 +46,5 @@ class ProgramsTest(unittest.TestCase):
         self.assertIn((programs.SELF, "me"), found)
 
     def test_size(self):
+        self.assertEqual((programs.size(68), programs.size(0)), ("1 КБ", "0 МБ"))
         self.assertEqual((programs.size(5 * 1024 ** 2), programs.size(1.5 * 1024 ** 3)), ("5 МБ", "1.5 ГБ"))

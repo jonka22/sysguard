@@ -5,7 +5,7 @@ from PySide6.QtCore import (QEasingCurve, QParallelAnimationGroup, QPoint, QPoin
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QStackedWidget, QWidget
 
-from .style import ACCENT, CRITICAL, WARN
+from .style import C
 
 
 class Ring(QWidget):
@@ -34,16 +34,16 @@ class Ring(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         side = min(self.width(), self.height() - 28) - 16
         rect = QRectF((self.width() - side) / 2, (self.height() - side - 32) / 2, side, side)
-        color = QColor(CRITICAL if self.value >= 90 else WARN if self.value >= 70 else ACCENT)
+        color = QColor(C.CRITICAL if self.value >= 90 else C.WARN if self.value >= 70 else C.ACCENT)
         pen = max(8, side // 13)
-        p.setPen(QPen(QColor("#272c40"), pen, Qt.SolidLine, Qt.RoundCap))
+        p.setPen(QPen(QColor(C.LINE), pen, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(rect, 0, 360 * 16)
         p.setPen(QPen(color, pen, Qt.SolidLine, Qt.RoundCap))
         p.drawArc(rect, 90 * 16, int(-self.value / 100 * 360 * 16))
-        p.setPen(QColor("#eef0fa"))
+        p.setPen(QColor(C.TEXT))
         p.setFont(QFont(self.font().family(), max(12, int(side / 7)), QFont.Bold))
         p.drawText(rect, Qt.AlignCenter, f"{self.value:.0f}%")
-        p.setPen(QColor("#8d93ad"))
+        p.setPen(QColor(C.MUTED))
         p.setFont(QFont(self.font().family(), 11))
         p.drawText(QRectF(0, rect.bottom() + 8, self.width(), 24), Qt.AlignCenter, self.title)
 
@@ -58,7 +58,7 @@ class Chart(QWidget):
         super().__init__()
         self.names, self.label, self.top = (first, second), label, top
         self.setMinimumHeight(120)
-        self.series = {ACCENT: [0.0] * self.POINTS, "#42d6a4": [0.0] * self.POINTS}
+        self.series = ([0.0] * self.POINTS, [0.0] * self.POINTS)
         self.shift = 1.0
         self.anim = QVariantAnimation(self, duration=1400, startValue=0.0, endValue=1.0)
         self.anim.valueChanged.connect(self._step)
@@ -68,7 +68,7 @@ class Chart(QWidget):
         self.update()
 
     def push(self, first: float, second: float):
-        for values, new in zip(self.series.values(), (first, second)):
+        for values, new in zip(self.series, (first, second)):
             values.append(new)
             del values[:-self.POINTS]
         self.anim.stop()
@@ -82,23 +82,24 @@ class Chart(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height() - 24
         x = 0
-        for name, (color, values) in zip(self.names, self.series.items()):
+        colors = (C.ACCENT, C.OK)
+        for name, color, values in zip(self.names, colors, self.series):
             text = f"● {name}: {self.label(values[-1])}"
             p.setPen(QColor(color))
             p.drawText(x, 14, text)
             x += p.fontMetrics().horizontalAdvance(text) + 24
-        top = self.top or max(1024.0, *(v * 1.1 for vs in self.series.values() for v in vs))
+        top = self.top or max(1024.0, *(v * 1.1 for vs in self.series for v in vs))
         if not self.top:
-            p.setPen(QColor("#8d93ad"))
+            p.setPen(QColor(C.MUTED))
             text = f"макс. {self.label(top)}"
             if x + p.fontMetrics().horizontalAdvance(text) < w:
                 p.drawText(QRectF(0, 0, w, 20), Qt.AlignRight, text)
         p.setClipRect(0, 22, w, h + 2)
-        p.setPen(QColor("#272c40"))
+        p.setPen(QColor(C.LINE))
         for i in range(5):
             p.drawLine(0, int(22 + h * i / 4), w, int(22 + h * i / 4))
         step = w / (self.POINTS - 2)
-        for color, values in self.series.items():
+        for color, values in zip(colors, self.series):
             points = [QPointF((i - self.shift) * step, 22 + h - v / top * h)
                       for i, v in enumerate(values)]
             path = QPainterPath(points[0])

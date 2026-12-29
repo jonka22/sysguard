@@ -1,78 +1,115 @@
 """Цвета, значки и таблица стилей."""
 
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
-ACCENT, OK, WARN, CRITICAL = "#6c8cff", "#42d6a4", "#ffb454", "#ff5d73"
-TEXT, MUTED = "#eef0fa", "#8d93ad"
-BACK, CARD, LINE = "#12141f", "#181b29", "#272c40"
-COLORS = {"info": MUTED, "ok": OK, "warn": WARN, "critical": CRITICAL}
+DARK = dict(ACCENT="#6c8cff", BRIGHT="#829eff", OK="#42d6a4", WARN="#ffb454", CRITICAL="#ff5d73",
+            TEXT="#eef0fa", MUTED="#8d93ad", FAINT="#5a6078", BACK="#12141f", CARD="#181b29",
+            LINE="#272c40", HOVER="#222638", PRESS="#323852", SELECT="#2f3a66", EDGE="#46507a",
+            SCROLL="#394060")
+LIGHT = dict(ACCENT="#4867e8", BRIGHT="#3654d1", OK="#15875c", WARN="#a85f00", CRITICAL="#cf2f49",
+             TEXT="#1b2033", MUTED="#5b637c", FAINT="#9aa1b5", BACK="#f3f5fa", CARD="#ffffff",
+             LINE="#dfe3ee", HOVER="#e9edf7", PRESS="#d0d6e6", SELECT="#dbe3ff", EDGE="#a3b0dc",
+             SCROLL="#c0c7da")
+C = SimpleNamespace(**DARK)   # текущие цвета, при смене темы меняются на месте
 ASSETS = (Path(__file__).parent / "assets").as_posix()
 
-STYLE = f"""
-QWidget {{ color: {TEXT}; font-size: 14px; }}
-QMainWindow, #page, QDialog, QMenu {{ background: {BACK}; }}
-#sidebar {{ background: {CARD}; }}
+
+def use(dark: bool) -> None:
+    vars(C).update(DARK if dark else LIGHT)
+
+
+def system_dark() -> bool:
+    """Тема рабочего стола. Qt в GNOME сообщает её неверно, поэтому спрашиваем портал."""
+    try:
+        answer = subprocess.run(
+            ["gdbus", "call", "--session", "--timeout", "1", "--dest", "org.freedesktop.portal.Desktop",
+             "--object-path", "/org/freedesktop/portal/desktop",
+             "--method", "org.freedesktop.portal.Settings.Read",
+             "org.freedesktop.appearance", "color-scheme"],
+            capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return "uint32 1" in answer or "uint32" not in answer
+
+
+def sheet() -> str:
+    return f"""
+QWidget {{ color: {C.TEXT}; font-size: 14px; }}
+QMainWindow, #page, QDialog, QMenu {{ background: {C.BACK}; }}
+#sidebar {{ background: {C.CARD}; }}
 #sidebar QPushButton {{ text-align: left; border-radius: 10px; padding: 11px 14px;
-    background: transparent; color: {MUTED}; }}
-#sidebar QPushButton:hover {{ background: #222638; color: {TEXT}; }}
-#sidebar QPushButton:checked {{ background: {ACCENT}; color: white; }}
-#card, #click {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 14px; }}
-#click:hover, #click:focus {{ border-color: #46507a; }}
+    background: transparent; color: {C.MUTED}; }}
+#sidebar QPushButton:hover {{ background: {C.HOVER}; color: {C.TEXT}; }}
+#sidebar QPushButton:checked {{ background: {C.ACCENT}; color: white; }}
+#card, #click {{ background: {C.CARD}; border: 1px solid {C.LINE}; border-radius: 14px; }}
+#click:hover, #click:focus {{ border-color: {C.EDGE}; }}
 #title {{ font-size: 24px; font-weight: bold; }}
 #logo {{ font-size: 19px; font-weight: bold; }}
 #heading {{ font-size: 20px; font-weight: bold; }}
 #section {{ font-size: 15px; font-weight: bold; }}
-#muted {{ color: {MUTED}; }}
-#small {{ color: {MUTED}; font-size: 12px; }}
+#muted {{ color: {C.MUTED}; }}
+#small {{ color: {C.MUTED}; font-size: 12px; }}
 #value {{ font-size: 20px; font-weight: bold; }}
-#step {{ background: #2f3a66; border-radius: 15px; font-weight: bold; }}
-#badge {{ background: {LINE}; color: {TEXT}; border-radius: 9px; padding: 1px 8px; font-size: 12px; }}
-QLineEdit, QPlainTextEdit, QComboBox {{ background: {CARD}; border: 1px solid {LINE};
-    border-radius: 10px; padding: 9px 12px; selection-background-color: {ACCENT}; }}
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{ border-color: {ACCENT}; }}
+#step {{ background: {C.SELECT}; border-radius: 15px; font-weight: bold; }}
+#stripe {{ border-radius: 2px; }}
+#dot {{ border-radius: 6px; }}
+#stripe[level="info"], #dot[level="info"] {{ background: {C.MUTED}; }}
+#stripe[level="ok"], #dot[level="ok"] {{ background: {C.OK}; }}
+#stripe[level="warn"], #dot[level="warn"] {{ background: {C.WARN}; }}
+#stripe[level="critical"], #dot[level="critical"] {{ background: {C.CRITICAL}; }}
+#line[level="warn"] {{ color: {C.WARN}; }}
+#line[level="critical"] {{ color: {C.CRITICAL}; }}
+#badge {{ background: {C.LINE}; color: {C.TEXT}; border-radius: 9px; padding: 1px 8px; font-size: 12px; }}
+QLineEdit, QPlainTextEdit, QComboBox {{ background: {C.CARD}; border: 1px solid {C.LINE};
+    border-radius: 10px; padding: 9px 12px; selection-background-color: {C.ACCENT}; }}
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{ border-color: {C.ACCENT}; }}
 QComboBox::drop-down {{ border: none; width: 30px; }}
 QComboBox::down-arrow {{ image: url("{ASSETS}/down.svg"); width: 16px; height: 16px; }}
-QComboBox QAbstractItemView {{ background: {CARD}; border: 1px solid {LINE};
-    selection-background-color: {ACCENT}; outline: none; }}
-QTableView {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 14px; padding: 6px;
-    selection-background-color: #2f3a66; selection-color: {TEXT}; outline: none; }}
+QComboBox QAbstractItemView {{ background: {C.CARD}; border: 1px solid {C.LINE};
+    selection-background-color: {C.ACCENT}; outline: none; }}
+QTableView {{ background: {C.CARD}; border: 1px solid {C.LINE}; border-radius: 14px; padding: 6px;
+    selection-background-color: {C.SELECT}; selection-color: {C.TEXT}; outline: none; }}
 QHeaderView, QTableCornerButton::section {{ background: transparent; }}
-QHeaderView::section {{ background: {CARD}; color: {MUTED}; border: none; padding: 8px; text-align: left; }}
-QPushButton {{ background: {LINE}; border: 1px solid transparent; border-radius: 9px; padding: 8px 16px; }}
-QPushButton:hover {{ background: #323852; }}
-QPushButton:focus {{ border-color: {ACCENT}; }}
-QPushButton:disabled {{ color: #5a6078; background: #1e2233; }}
-#primary {{ background: {ACCENT}; color: white; font-weight: bold; }}
-#primary:hover {{ background: #829eff; }}
+QHeaderView::section {{ background: {C.CARD}; color: {C.MUTED}; border: none; padding: 8px; text-align: left; }}
+QPushButton {{ background: {C.LINE}; border: 1px solid transparent; border-radius: 9px; padding: 8px 16px; }}
+QPushButton:hover {{ background: {C.PRESS}; }}
+QPushButton:focus {{ border-color: {C.ACCENT}; }}
+QPushButton:disabled {{ color: {C.FAINT}; background: {C.HOVER}; }}
+#primary {{ background: {C.ACCENT}; color: white; font-weight: bold; }}
+#primary:hover {{ background: {C.BRIGHT}; }}
 #primary:focus {{ border-color: white; }}
-#primary:disabled {{ background: {LINE}; color: #5a6078; }}
-#chip {{ background: transparent; border: 1px solid {LINE}; border-radius: 15px; padding: 5px 14px; color: {MUTED}; }}
-#chip:hover, #chip:focus {{ border-color: #46507a; color: {TEXT}; }}
-#chip:checked {{ background: #2f3a66; border-color: {ACCENT}; color: {TEXT}; }}
+#primary:disabled {{ background: {C.LINE}; color: {C.FAINT}; }}
+#chip {{ background: transparent; border: 1px solid {C.LINE}; border-radius: 15px; padding: 5px 14px; color: {C.MUTED}; }}
+#chip:hover, #chip:focus {{ border-color: {C.EDGE}; color: {C.TEXT}; }}
+#chip:checked {{ background: {C.SELECT}; border-color: {C.ACCENT}; color: {C.TEXT}; }}
 QCheckBox {{ spacing: 10px; padding: 3px 0; }}
-QCheckBox::indicator {{ width: 18px; height: 18px; border: 1px solid #5a6078; border-radius: 6px; }}
-QCheckBox::indicator:hover, QCheckBox::indicator:focus {{ border-color: {ACCENT}; }}
-QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT};
+QCheckBox::indicator {{ width: 18px; height: 18px; border: 1px solid {C.FAINT}; border-radius: 6px; }}
+QCheckBox::indicator:hover, QCheckBox::indicator:focus {{ border-color: {C.ACCENT}; }}
+QCheckBox::indicator:checked {{ background: {C.ACCENT}; border-color: {C.ACCENT};
     image: url("{ASSETS}/check.svg"); }}
-QSlider::groove:horizontal {{ height: 6px; background: {LINE}; border-radius: 3px; }}
-QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 3px; }}
-QSlider::handle:horizontal {{ width: 16px; margin: -5px 0; border-radius: 8px; background: white; }}
-QProgressBar {{ background: {LINE}; border: none; border-radius: 4px; max-height: 8px; min-height: 8px; }}
-QProgressBar::chunk {{ background: {ACCENT}; border-radius: 4px; }}
+QSlider::groove:horizontal {{ height: 6px; background: {C.LINE}; border-radius: 3px; }}
+QSlider::sub-page:horizontal {{ background: {C.ACCENT}; border-radius: 3px; }}
+QSlider::handle:horizontal {{ width: 12px; margin: -5px 0; border-radius: 8px; background: white;
+    border: 2px solid {C.ACCENT}; }}
+QProgressBar {{ background: {C.LINE}; border: none; border-radius: 4px; max-height: 8px; min-height: 8px; }}
+QProgressBar::chunk {{ background: {C.ACCENT}; border-radius: 4px; }}
 QScrollArea, #scroll {{ background: transparent; border: none; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
-QScrollBar::handle:vertical {{ background: #394060; border-radius: 3px; min-height: 36px; }}
-QScrollBar::handle:vertical:hover {{ background: #4d5680; }}
+QScrollBar::handle:vertical {{ background: {C.SCROLL}; border-radius: 3px; min-height: 36px; }}
+QScrollBar::handle:vertical:hover {{ background: {C.EDGE}; }}
 QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
-QScrollBar::handle:horizontal {{ background: #394060; border-radius: 3px; min-width: 36px; }}
+QScrollBar::handle:horizontal {{ background: {C.SCROLL}; border-radius: 3px; min-width: 36px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
-QToolTip {{ background: {LINE}; color: {TEXT}; border: none; padding: 6px; }}
+QToolTip {{ background: {C.LINE}; color: {C.TEXT}; border: none; padding: 6px; }}
 """
+
 
 SHIELD = '<path d="M12 3l7.5 2.8v5.4c0 4.700-3.100 8.200-7.500 9.800-4.400-1.600-7.500-5.100-7.500-9.800V5.800z"/>'
 ICONS = {
@@ -105,6 +142,6 @@ def pixmap(name: str, color: str, size: int) -> QPixmap:
 
 
 def icon(name: str) -> QIcon:
-    result = QIcon(pixmap(name, MUTED, 20))
+    result = QIcon(pixmap(name, C.MUTED, 20))
     result.addPixmap(pixmap(name, "#ffffff", 20), QIcon.Normal, QIcon.On)
     return result
