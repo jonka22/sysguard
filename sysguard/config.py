@@ -2,7 +2,7 @@ import json
 import os
 from pathlib import Path
 
-from .store import write_atomic
+from .files import write_atomic
 
 PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "sysguard" / "config.json"
 
@@ -15,6 +15,7 @@ DEFAULTS = {
     "login_limit": 5,     # неудачных входов с одного адреса за минуту
     "notify": True,
     "guard": True,        # проверять новые файлы в загрузках
+    "devices": True,      # предлагать проверку флешек
     "history": True,      # вести историю нагрузки
     "theme": "dark",      # dark, light, system
     "schedule": "weekly",  # off, daily, weekly, monthly

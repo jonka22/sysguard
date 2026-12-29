@@ -8,8 +8,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
-                               QSlider, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
+                               QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
 from . import events as logic
 from .style import C, pixmap
@@ -155,6 +155,43 @@ class CardList(Scroll):
                                      else self.opened.discard(k))
                 self.box.addWidget(card)
         self.verticalScrollBar().setValue(place)
+
+
+class SizeRow(QFrame):
+    """Папка или файл с полоской размера. По клику открывается."""
+
+    def __init__(self, name, size, share, action=None, buttons=()):
+        super().__init__(objectName="row")
+        self.action = action
+        row = QHBoxLayout(self)
+        row.setContentsMargins(14, 8, 14, 8)
+        row.setSpacing(14)
+        title = Elided("")
+        title.set_full(name)
+        title.setToolTip(breakable(name))
+        row.addWidget(title, 3)
+        bar = QProgressBar(textVisible=False, maximum=1000, value=round(share * 1000))
+        row.addWidget(bar, 2)
+        value = label(size)
+        value.setFixedWidth(80)
+        value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row.addWidget(value)
+        for text, action in buttons:
+            row.addWidget(button(text, action))
+        if self.action:
+            self.setCursor(Qt.PointingHandCursor)
+            self.setFocusPolicy(Qt.StrongFocus)
+            self.setAccessibleName(f"{name}, {size}")
+
+    def mouseReleaseEvent(self, event):
+        if self.action and event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.action()
+
+    def keyPressEvent(self, event):
+        if self.action and event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.action()
+        else:
+            super().keyPressEvent(event)
 
 
 class StatusCard(Card):

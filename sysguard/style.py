@@ -99,6 +99,8 @@ QSlider::handle:horizontal {{ width: 12px; margin: -5px 0; border-radius: 8px; b
     border: 2px solid {C.ACCENT}; }}
 QProgressBar {{ background: {C.LINE}; border: none; border-radius: 4px; max-height: 8px; min-height: 8px; }}
 QProgressBar::chunk {{ background: {C.ACCENT}; border-radius: 4px; }}
+#row {{ background: {C.CARD}; border: 1px solid {C.LINE}; border-radius: 10px; }}
+#row:hover, #row:focus {{ border-color: {C.EDGE}; }}
 QScrollArea, #scroll {{ background: transparent; border: none; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: {C.SCROLL}; border-radius: 3px; min-height: 36px; }}
@@ -118,6 +120,7 @@ ICONS = {
     "processes": '<path d="M3 12h4l3-7 4 14 3-7h4"/>',
     "network": '<circle cx="12" cy="12" r="8.500"/><path d="M3.500 12h17M12 3.500c5 5 5 12 0 17M12 3.500c-5 5-5 12 0 17"/>',
     "history": '<path d="M4 12a8 8 0 1 0 2.500-5.800L4 8.500M4 4v4.500h4.500M12 8v4.500l3 2"/>',
+    "disk": '<ellipse cx="12" cy="6.500" rx="8" ry="3"/><path d="M4 6.500v11c0 1.700 3.600 3 8 3s8-1.300 8-3v-11M4 12c0 1.700 3.600 3 8 3s8-1.300 8-3"/>',
     "events": '<path d="M6 16V10.500a6 6 0 0 1 12 0V16l1.500 2h-15zM10 21h4"/>',
     "scan": '<circle cx="11" cy="11" r="6.500"/><path d="M16 16l4.500 4.500"/>',
     "settings": '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',

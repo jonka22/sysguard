@@ -22,7 +22,8 @@ from . import config as config_module
 from . import events as logic
 from . import help as help_texts
 from . import history as past
-from . import network, programs
+from . import network, programs, startup
+from .devices import Watch
 from .guard import DownloadGuard
 from .monitor import Event
 from .quarantine import Quarantine, QuarantineError
@@ -31,13 +32,14 @@ from .schedule import Schedule
 from .store import MAX_EVENTS, Store
 from .style import C, icon, pixmap, sheet, system_dark, use
 from .tables import Bar, Table
-from .views import (Card, CardList, Elided, EventList, ItemCard, Scroll, Slider, StatusCard, Tile,
-                    breakable, button, label, marked, plural)
+from .views import (Card, CardList, Elided, EventList, ItemCard, Scroll, SizeRow, Slider, StatusCard,
+                    Tile, breakable, button, label, marked, plural, show_in_folder)
 from .widgets import Chart, Pages, Ring, Timeline
-from .worker import ScanWorker, Worker
+from .worker import DiskWorker, ScanWorker, Worker
 
-HISTORY, EVENTS, SCAN, HELP = 3, 4, 5, 7   # номера разделов
+HISTORY, EVENTS, DISK, SCAN, HELP = 3, 4, 5, 6, 8   # номера разделов
 ME = getpass.getuser()
+STARTUP = re.compile(r"Новая программа в автозапуске «[^»]*»[^:]*: (/.+)")
 THREAT = re.compile(r"(?:Возможная|Найдена) угроза (\S+): (/.+)")
 def clear_box(box):
     while box.count():
@@ -70,6 +72,8 @@ class Window(QMainWindow):
         self.quarantine = Quarantine(store.quarantine_path)
         self.schedule = Schedule()
         self.history = past.History(store.history_path)
+        self.devices, self.device_path = Watch(), None
+        self.disk = self.usage = None
         self.scan = None
         self.scheduled = False   # идёт проверка по расписанию
         self.findings = []
@@ -99,6 +103,7 @@ class Window(QMainWindow):
         builders = [("Обзор", "overview", self.overview), ("Процессы", "processes", self.processes),
                     ("Сеть", "network", self.network), ("История", "history", self.history_page),
                     ("События", "events", self.event_page),
+                    ("Диск", "disk", self.disk_page),
                     ("Проверка", "scan", self.scan_page), ("Настройки", "settings", self.settings),
                     ("Помощь", "help", self.help_page)]
         self.icons = []   # (кнопка, значок): перерисовываются при смене темы
@@ -149,6 +154,8 @@ class Window(QMainWindow):
             self.show_events()
         elif index == HISTORY:
             self.show_history()
+        elif index == DISK and self.usage is None and not self.disk:
+            self.measure_disk()
         elif index == HELP:
             self.show_health()
         self.pages.go(index)
@@ -156,6 +163,13 @@ class Window(QMainWindow):
     def overview(self, box):
         self.hero = StatusCard(self.scan_now, lambda: self.open_page(EVENTS), self.mark_seen)
         box.addWidget(self.hero)
+        self.device_card = Card(layout=QHBoxLayout)
+        self.device_text = label(wrap=True)
+        self.device_card.box.addWidget(self.device_text, 1)
+        self.device_card.box.addWidget(button("Не сейчас", self.device_card.hide))
+        self.device_card.box.addWidget(button("Проверить", self.scan_device, "primary"))
+        self.device_card.hide()
+        box.addWidget(self.device_card)
         row = QHBoxLayout()
         row.setSpacing(12)
         load = Card(layout=QHBoxLayout)
@@ -193,14 +207,16 @@ class Window(QMainWindow):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.proc_view = QButtonGroup(self)
-        for index, name in enumerate(("Мои программы", "Вместе с системными", "Каждый процесс")):
+        for index, name in enumerate(("Мои программы", "Вместе с системными", "Каждый процесс",
+                                      "Автозапуск")):
             chip = QPushButton(name, checkable=True, objectName="chip")
             self.proc_view.addButton(chip, index)
             row.addWidget(chip)
         self.proc_view.button(0).setChecked(True)
-        self.proc_view.idClicked.connect(lambda _: self.show_tables())
+        self.proc_view.idClicked.connect(self.switch_proc_view)
         self.search = QLineEdit(placeholderText="Найти программу", clearButtonEnabled=True)
         row.addWidget(self.search, 1)
+        row.addStretch()
         box.addLayout(row)
         self.proc_table = Table([("Программа", ""), ("Что это", ""), ("Процессов", ""),
                                  ("Процессор", lambda v: f"{v:.1f}%"), ("Память", programs.size)],
@@ -213,6 +229,9 @@ class Window(QMainWindow):
         self.search.textChanged.connect(self.proc_table.proxy.setFilterFixedString)
         self.proc_table.selectionModel().selectionChanged.connect(lambda *_: self.show_program())
         box.addWidget(self.proc_table, 1)
+        self.startup_list = Scroll()
+        self.startup_list.hide()
+        box.addWidget(self.startup_list, 1)
         self.members = {}
         self.proc_card = Card(layout=QHBoxLayout)
         texts = QVBoxLayout()
@@ -226,6 +245,67 @@ class Window(QMainWindow):
         self.proc_card.box.addWidget(self.kill_button)
         self.proc_card.hide()
         box.addWidget(self.proc_card)
+
+    def switch_proc_view(self, index):
+        startup_view = index == 3
+        self.startup_list.setVisible(startup_view)
+        self.proc_table.setVisible(not startup_view)
+        self.search.setVisible(not startup_view)
+        if startup_view:
+            self.proc_card.hide()
+            self.show_startup()
+        else:
+            self.show_tables()
+            self.show_program()
+
+    def show_startup(self):
+        self.startup_list.clear()
+        box = self.startup_list.box
+        box.addWidget(label("Эти программы добавлены в автозапуск для твоего пользователя. Стандартные части "
+                            "рабочего стола и системные службы здесь не показаны.", "muted", wrap=True))
+        found = startup.entries()
+        for entry in found:
+            action = (("Отключить", lambda e=entry: self.switch_startup(e, False)) if entry.enabled else
+                      ("Включить", lambda e=entry: self.switch_startup(e, True)))
+            box.addWidget(ItemCard(
+                "ok" if entry.enabled else "info", entry.name,
+                "Служба" if entry.kind == "service" else "Программа",
+                badge="запускается" if entry.enabled else "отключена",
+                details=breakable(f"Команда: {entry.command or 'не указана'}"), path=entry.path,
+                actions=[action], opened=True))
+        if not found:
+            box.addWidget(label("Дополнительных программ в автозапуске нет", "muted"))
+
+    def switch_startup(self, entry, on):
+        """True, если получилось."""
+        if not on:
+            answer = QMessageBox.question(
+                self, "Отключить автозапуск?",
+                f"«{entry.name}» больше не будет запускаться при входе. Включить обратно можно в разделе "
+                "«Процессы», «Автозапуск».", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if answer != QMessageBox.Yes:
+                return False
+        expected = self.worker.monitor.expected
+        if entry.kind == "desktop":
+            expected.add(entry.path)
+        try:
+            startup.switch(entry, on)
+        except startup.StartupError as error:
+            expected.discard(entry.path)
+            QMessageBox.warning(self, "SysGuard", str(error))
+            return False
+        self.show_startup()
+        return True
+
+    def disable_from_event(self, path, text):
+        entry = next((e for e in startup.entries() if e.path == path), None)
+        if entry is None or not entry.enabled:
+            QMessageBox.information(self, "SysGuard", "Эта программа уже не в автозапуске.")
+        elif not self.switch_startup(entry, False):
+            return
+        self.resolve(text)
+        self.show_events()
+        self.update_status(force=True)
 
     def show_program(self):
         """Подробности о выбранной строке."""
@@ -395,6 +475,108 @@ class Window(QMainWindow):
             self.history.clear()
             self.show_history()
 
+    def disk_page(self, box):
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.disk_note = label("Что занимает место в твоей домашней папке", "muted", wrap=True)
+        row.addWidget(self.disk_note, 1)
+        self.disk_button = button("Посчитать заново", self.measure_disk)
+        row.addWidget(self.disk_button)
+        box.addLayout(row)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.disk_view = QButtonGroup(self)
+        for index, name in enumerate(("Папки", "Самые большие файлы")):
+            chip = QPushButton(name, checkable=True, objectName="chip")
+            self.disk_view.addButton(chip, index)
+            row.addWidget(chip)
+        self.disk_view.button(0).setChecked(True)
+        self.disk_view.idClicked.connect(lambda _: self.show_disk())
+        self.disk_back = button("Назад", lambda: self.show_disk(os.path.dirname(self.disk_folder)))
+        self.disk_back.hide()
+        self.disk_path = Elided("muted")
+        row.addSpacing(8)
+        row.addWidget(self.disk_back)
+        row.addWidget(self.disk_path, 1)
+        self.disk_open = button("Открыть папку", lambda: show_in_folder(self.disk_folder))
+        row.addWidget(self.disk_open)
+        box.addLayout(row)
+        self.disk_list = Scroll(6)
+        box.addWidget(self.disk_list, 1)
+        self.disk_folder = os.path.expanduser("~")
+
+    def measure_disk(self):
+        self.disk_button.setEnabled(False)
+        self.disk_note.setText("Считаю…")
+        self.disk = DiskWorker(os.path.expanduser("~"))
+        self.disk.progress.connect(lambda count: self.disk_note.setText(f"Считаю… файлов: {count}"))
+        self.disk.ended.connect(self.disk_measured)
+        self.disk.start()
+
+    def disk_measured(self, usage):
+        self.disk.wait()
+        self.disk = None
+        self.disk_button.setEnabled(True)
+        if usage is None:
+            self.disk_note.setText("Посчитать не получилось")
+            return
+        self.usage = usage
+        free = psutil.disk_usage(usage.root).free
+        self.disk_note.setText(f"Домашняя папка занимает {programs.size(usage.folders[usage.root])}, "
+                               f"свободно {programs.size(free)}. SysGuard ничего не удаляет: "
+                               "открой папку и реши сам.")
+        self.show_disk(self.disk_folder if self.disk_folder in usage.folders else usage.root)
+
+    def show_disk(self, folder=None):
+        if self.usage is None:
+            return
+        self.disk_folder = folder or self.disk_folder
+        root, files = self.usage.root, self.disk_view.checkedId() == 1
+        self.disk_back.setVisible(self.disk_folder != root and not files)
+        self.disk_open.setVisible(not files)
+        self.disk_path.set_full("" if files else breakable(self.disk_folder.replace(root, "~", 1), ""))
+        self.disk_list.clear()
+        box = self.disk_list.box
+        if files:
+            most = self.usage.files[0][0] if self.usage.files else 0
+            for size, path in self.usage.files[:50]:
+                box.addWidget(SizeRow(breakable(os.path.relpath(path, root), ""), programs.size(size),
+                                      size / (most or 1), buttons=[("Показать", lambda p=path: show_in_folder(p))]))
+            return
+        items = [item for item in self.usage.inside(self.disk_folder) if item[0]]
+        whole = self.usage.folders[self.disk_folder] or 1
+        for size, path in items[:60]:
+            name = breakable(os.path.basename(path), "") if path else "Файлы прямо в этой папке"
+            opened = (lambda p=path: self.show_disk(p)) if path and self.usage.children.get(path) else None
+            box.addWidget(SizeRow(name + ("  ›" if opened else ""), programs.size(size), size / whole, opened))
+        if len(items) > 60:
+            box.addWidget(label(f"И ещё мелких папок: {len(items) - 60}", "muted"))
+        if not items:
+            box.addWidget(label("Здесь пусто", "muted"))
+        self.disk_list.verticalScrollBar().setValue(0)
+
+    def check_devices(self):
+        new, gone = self.devices.poll()
+        if self.device_path in gone:
+            self.device_card.hide()
+        for path, name in new.items():
+            if self.config["devices"]:
+                name = breakable(name, "")
+                self.device_path = path
+                self.device_text.setText(f"Подключён носитель «{name}». Проверить его на вирусы?")
+                self.device_card.show()
+                if self.config["notify"]:
+                    notify(f"Подключён носитель «{name}». Проверить его можно в SysGuard.")
+
+    def scan_device(self):
+        if self.scan:
+            QMessageBox.information(self, "SysGuard", "Сейчас идёт другая проверка. Дождись её или останови.")
+            return
+        self.device_card.hide()
+        if os.path.isdir(self.device_path):
+            self.open_page(SCAN)
+            self.start_scan([self.device_path], False)
+
     def event_page(self, box):
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -490,7 +672,7 @@ class Window(QMainWindow):
             self.start_scan(targets, self.scan_scope.currentIndex() == 0)
 
     def start_scan(self, targets, quick, scheduled=False):
-        self.scheduled = scheduled
+        self.scheduled, self.scan_quick = scheduled, quick
         self.scan_view.button(0).click()
         self.findings = []
         self.scan_started = time.time()
@@ -544,6 +726,8 @@ class Window(QMainWindow):
         self.scan_bar.hide()
         self.scan_path.hide()
         if complete:
+            if self.scan_quick:  # проверка одной папки или флешки не заменяет плановую
+                self.state["quick_ended"] = time.time()
             self.state["scan"] = {"started": self.scan_started, "ended": time.time(),
                                   "remaining": remaining, "findings": self.findings[:300]}
             self.store.save_state(self.state)
@@ -598,6 +782,9 @@ class Window(QMainWindow):
 
     def event_actions(self, event):
         """Кнопки у события об угрозе, пока файл на месте."""
+        added = STARTUP.match(event.text)
+        if added and os.path.lexists(added[1]):
+            return (("Отключить", lambda: self.disable_from_event(added[1], event.text)),)
         match = THREAT.match(event.text)
         if not match or not os.path.lexists(match[2]):
             return ()
@@ -719,7 +906,7 @@ class Window(QMainWindow):
 
     def check_schedule(self, cpu):
         now = time.time()
-        last = max((self.state.get("scan") or {}).get("ended", 0), self.state["watching_since"])
+        last = max(self.state.get("quick_ended", 0), self.state["watching_since"])
         battery = psutil.sensors_battery()
         on_battery = battery is not None and battery.power_plugged is False
         if self.schedule.ready(self.config["schedule"], last, now, cpu, on_battery) and not self.scan:
@@ -774,6 +961,8 @@ class Window(QMainWindow):
             self.save()
         if self.scan:
             self.scan.stop()
+        if self.disk:
+            self.disk.stop()
         self.guard.stop()
         self.worker.stop()
 
@@ -799,6 +988,7 @@ class Window(QMainWindow):
 
         card = Card("Проверка на вирусы")
         self.checkbox(card, "Проверять новые файлы в загрузках", "guard")
+        self.checkbox(card, "Предлагать проверить подключённую флешку", "devices")
         self.chooser(card, "Быстрая проверка по расписанию", "schedule",
                      (("off", "Выключена"), ("daily", "Каждый день"), ("weekly", "Раз в неделю"),
                       ("monthly", "Раз в месяц")))
@@ -977,6 +1167,7 @@ class Window(QMainWindow):
         self.chart.push(data["cpu"], data["ram"])
         self.net_chart.push(data["down"], data["up"])
         self.check_schedule(data["cpu"])
+        self.check_devices()
         self.guard_status.setText("Загрузки: " + self.guard.status)
         self.status.setText(f"Под наблюдением: {data['files']} файлов, "
                             f"{len(data['ports'])} открытых портов")
@@ -985,6 +1176,9 @@ class Window(QMainWindow):
 
     def show_tables(self):
         if not self.data:
+            return
+        if self.proc_view.checkedId() == 3:
+            self.show_network()
             return
         view, procs, cores = self.proc_view.checkedId(), self.data["procs"], os.cpu_count() or 1
         self.proc_table.source.rename(2, "PID" if view == 2 else "Процессов")

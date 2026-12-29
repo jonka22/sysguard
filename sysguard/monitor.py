@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import psutil
 
-from . import network, packages
+from . import network, packages, startup
 
 FAILED_LOGIN = re.compile(r"Failed \S+ for (?:invalid user )?.* from (\S+) port \d+")
 MAX_FILES = 2000   # на каждую отслеживаемую папку
@@ -106,6 +106,7 @@ class Monitor:
         self.sustain = Sustain()
         self.watch, self.files = (store and store.load_baseline()) or (None, None)
         self.offline = self.files is not None  # первая проверка сравнивает с прошлым запуском
+        self.expected = set()  # файлы, которые сейчас меняет сам SysGuard по команде пользователя
         self.truncated = set()
         self.ports = None
         self.talks = {}
@@ -152,11 +153,15 @@ class Monitor:
         # Снимок по другому списку сравнивать нельзя: он становится новым образцом
         if self.files is not None and watch == self.watch:
             changes = diff(self.files, current)
+            expected = {path for _, path in changes if path in self.expected}
+            self.expected -= expected
+            changes = [change for change in changes if change[1] not in expected]
             note = OFFLINE if self.offline else ""
             updates = self.updates() if self.updates else None
             for kind, path in changes[:MAX_CHANGES]:
                 level = "critical" if "/.ssh/" in path or path.startswith("/etc/") else "warn"
                 reason = None
+                name = startup.describe_new(path) if kind == "создан" else None
                 if updates and path in current and path.startswith("/etc/"):
                     reason = updates.explain(path, current[path][1] / 1e9)
                 if reason:
@@ -164,6 +169,10 @@ class Monitor:
                     level = "info" if verified else "warn"
                     text = (f"Файл {kind}{note} обновлением пакета {package}: {path}" if verified else
                             f"Файл {kind}{note} во время установки пакета {package}: {path}")
+                elif name:
+                    own = startup.is_own(path)
+                    level = "info" if own else "warn"
+                    text = f"Новая программа в автозапуске «{name}»{note}: {path}"
                 else:
                     text = f"Файл {kind}{note}: {path}"
                 self.emit(level, "Файлы", text, now)

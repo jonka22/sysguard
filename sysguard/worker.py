@@ -10,6 +10,7 @@ import time
 
 from PySide6.QtCore import QThread, Signal
 
+from . import diskuse
 from .monitor import Monitor
 from .scanner import Cancelled, Scanner
 
@@ -101,4 +102,24 @@ class ScanWorker(QThread):
 
     def stop(self):
         self.scanner.cancel()
+        self.wait(5000)
+
+
+class DiskWorker(QThread):
+    progress = Signal(int)
+    ended = Signal(object)   # Usage или None
+
+    def __init__(self, folder: str):
+        super().__init__()
+        self.folder = folder
+        self.cancelled = threading.Event()
+
+    def run(self):
+        try:
+            self.ended.emit(diskuse.measure(self.folder, self.cancelled, self.progress.emit))
+        except (diskuse.Cancelled, OSError):
+            self.ended.emit(None)
+
+    def stop(self):
+        self.cancelled.set()
         self.wait(5000)

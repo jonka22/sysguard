@@ -8,8 +8,8 @@ import time
 import uuid
 from pathlib import Path
 
+from .files import write_atomic
 from .scanner import digest
-from .store import write_atomic
 
 
 class QuarantineError(Exception):
