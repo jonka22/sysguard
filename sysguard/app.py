@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 
 from . import autostart
 from . import config as config_module
+from .guard import DownloadGuard
 from .monitor import Event
 from .store import Store
 from .tables import Table
@@ -57,7 +58,8 @@ HELP = """<h3>Что делает SysGuard</h3>
 <b>Подбор пароля:</b> отключи SSH, если он не нужен, или разреши вход только по ключу.</p>
 <h3>Ограничения</h3>
 <p>Раздел «Проверка» ищет вирусы через ClamAV, если он установлен. Чистый результат не даёт
-полной гарантии. Постоянное наблюдение следит за признаками, а вирусы само не ищет. Изменения файлов, сделанные, пока он закрыт,
+полной гарантии. Новые файлы в загрузках проверяются сами
+через несколько секунд, но не открывай файл раньше, чем появится результат в «Событиях». Изменения файлов, сделанные, пока он закрыт,
 он покажет при следующем запуске, а процессы, порты и входы за это время не увидит.
 Часть сведений о чужих процессах доступна только с правами администратора.</p>"""
 
@@ -127,6 +129,9 @@ class Window(QMainWindow):
         self.login_status.setText("Входы: " + self.worker.logins.status)
         self.worker.updated.connect(self.refresh)
         self.worker.start()
+        self.guard = DownloadGuard(self.downloads(), config, store, lambda: self.scan is not None)
+        self.guard.event.connect(self.guard_event)
+        self.guard.start()
 
     def overview(self, box):
         self.status = QLabel("Собираю данные…", objectName="muted")
@@ -144,6 +149,8 @@ class Window(QMainWindow):
         self.login_status = QLabel(objectName="muted")
         self.login_status.setWordWrap(True)
         box.addWidget(self.login_status)
+        self.guard_status = QLabel(objectName="muted", wordWrap=True)
+        box.addWidget(self.guard_status)
 
     def processes(self, box):
         self.search = QLineEdit(placeholderText="Поиск по имени, пользователю или PID")
@@ -256,6 +263,18 @@ class Window(QMainWindow):
         if complete and self.config["notify"]:
             notify(f"Проверка завершена. {result}.")
 
+    @staticmethod
+    def downloads():
+        folder = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
+        # Если папка загрузок не настроена, система называет ею весь домашний каталог
+        home = os.path.expanduser("~")
+        return folder if os.path.normpath(folder) != home else os.path.join(home, "Downloads")
+
+    def guard_event(self, event):
+        self.record(event)
+        if event.level != "info":
+            self.announce([event])
+
     def record(self, event):
         self.store.add_event(event)
         self.add_event(event)
@@ -263,6 +282,7 @@ class Window(QMainWindow):
     def stop_threads(self):
         if self.scan:
             self.scan.stop()
+        self.guard.stop()
         self.worker.stop()
 
     def settings(self, box):
@@ -285,9 +305,12 @@ class Window(QMainWindow):
                                         checked=self.config["background"])
         self.background_box.toggled.connect(
             lambda on: self.config.__setitem__("background", on))
+        self.guard_box = QCheckBox("Проверять новые файлы в загрузках на вирусы",
+                                   checked=self.config["guard"])
+        self.guard_box.toggled.connect(lambda on: self.config.__setitem__("guard", on))
         self.autostart_box = QCheckBox("Запускать при входе в систему",
                                        checked=autostart.enabled())
-        for checkbox in (self.notify_box, self.background_box, self.autostart_box):
+        for checkbox in (self.notify_box, self.guard_box, self.background_box, self.autostart_box):
             box.addWidget(checkbox)
         box.addWidget(QLabel("Отслеживаемые файлы и папки, по одному в строке"))
         self.watch = QPlainTextEdit("\n".join(self.config["watch"]))
@@ -324,6 +347,7 @@ class Window(QMainWindow):
             ring.set_value(data[key])
         self.chart.push(data["cpu"], data["ram"])
         self.net_chart.push(data["down"], data["up"])
+        self.guard_status.setText("Загрузки: " + self.guard.status)
         self.status.setText(f"Под наблюдением: {data['files']} файлов, "
                             f"{len(data['ports'])} открытых портов")
         if self.isVisible():

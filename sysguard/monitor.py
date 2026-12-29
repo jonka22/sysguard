@@ -9,8 +9,11 @@ from dataclasses import dataclass
 
 import psutil
 
+from . import packages
+
 FAILED_LOGIN = re.compile(r"Failed \S+ for (?:invalid user )?.* from (\S+) port \d+")
 MAX_FILES = 2000   # на каждую отслеживаемую папку
+UPDATE_WAIT = 900  # секунд ждать конца установки пакетов
 MAX_CHANGES = 50   # событий о файлах за одну проверку
 
 
@@ -124,6 +127,8 @@ class Monitor:
         self.flagged = set()
         self._new = []
         self._last_files = 0.0
+        self._update_since = None
+        self.updates = packages.Updates if packages.available() else None
         psutil.cpu_percent()
 
     def emit(self, level: str, category: str, text: str, now: float | None = None):
@@ -161,9 +166,20 @@ class Monitor:
         if self.files is not None and watch == self.watch:
             changes = diff(self.files, current)
             note = " (пока SysGuard был закрыт)" if self.offline else ""
+            updates = self.updates() if self.updates else None
             for kind, path in changes[:MAX_CHANGES]:
                 level = "critical" if "/.ssh/" in path or path.startswith("/etc/") else "warn"
-                self.emit(level, "Файлы", f"Файл {kind}{note}: {path}", now)
+                reason = None
+                if updates and path in current and path.startswith("/etc/"):
+                    reason = updates.explain(path, current[path][1] / 1e9)
+                if reason:
+                    package, verified = reason
+                    level = "info" if verified else "warn"
+                    text = (f"Файл {kind}{note} обновлением пакета {package}: {path}" if verified else
+                            f"Файл {kind}{note} во время установки пакета {package}: {path}")
+                else:
+                    text = f"Файл {kind}{note}: {path}"
+                self.emit(level, "Файлы", text, now)
             if len(changes) > MAX_CHANGES:
                 self.emit("warn", "Файлы",
                           f"И ещё изменений в файлах{note}: {len(changes) - MAX_CHANGES}", now)
@@ -171,6 +187,14 @@ class Monitor:
         self.files, self.watch, self.offline = current, watch, False
         if changed and self.store:
             self.store.save_baseline(watch, current)
+
+    def updating(self, now: float) -> bool:
+        """Пока ставятся пакеты, причину изменений не узнать: проверка файлов откладывается."""
+        if not self.updates or not packages.transaction_running():
+            self._update_since = None
+            return False
+        self._update_since = self._update_since or now
+        return now - self._update_since < UPDATE_WAIT
 
     def check_truncated(self, folders: list[str], now: float):
         for folder in sorted(set(folders) - self.truncated):
@@ -218,18 +242,19 @@ class Monitor:
                                          "memory_percent", "create_time", "ppid"]):
             info = proc.info
             procs.append({"pid": info["pid"], "created": info["create_time"],
-                          "own": info["ppid"] == os.getpid(),
+                          "own": os.getpid() in (info["pid"], info["ppid"]),
                           "name": info["name"] or "?", "user": info["username"] or "?",
                           "cpu": info["cpu_percent"] or 0.0, "ram": info["memory_percent"] or 0.0})
         cpu = psutil.cpu_percent()
         disk = psutil.disk_usage("/").percent
         ram = psutil.virtual_memory().percent
-        self.check_resources(cpu, ram, procs, now, disk)
+        own = sum(p["cpu"] for p in procs if p["own"]) / (os.cpu_count() or 1)
+        self.check_resources(max(0.0, cpu - own), ram, procs, now, disk)
         try:
             self.check_ports(listening_ports(), now)
         except psutil.AccessDenied:
             pass
-        if now - self._last_files >= 3:
+        if now - self._last_files >= 3 and not self.updating(now):
             self._last_files = now
             watch = list(self.config["watch"])  # интерфейс может сменить список во время обхода
             files, truncated = snapshot(watch)

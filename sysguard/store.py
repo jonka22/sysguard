@@ -31,6 +31,7 @@ class Store:
         self.events_path = folder / "events.jsonl"
         self.baseline_path = folder / "baseline.json"
         self.scan_cache_path = folder / "scan_cache.db"
+        self.guard_path = folder / "guard_time"
         self.lock = threading.Lock()  # пишет фоновый поток, очищает интерфейс
 
     def load_events(self) -> list[Event]:
@@ -74,6 +75,15 @@ class Store:
     def save_baseline(self, watch: list, files: dict) -> None:
         self._guard(lambda: write_atomic(self.baseline_path,
                                          json.dumps({"watch": watch, "files": files})))
+
+    def load_guard_time(self) -> float | None:
+        try:
+            return float(self.guard_path.read_text())
+        except (OSError, ValueError):
+            return None
+
+    def save_guard_time(self, now: float) -> None:
+        self._guard(lambda: write_atomic(self.guard_path, str(now)))
 
     @staticmethod
     def _line(event: Event) -> str:

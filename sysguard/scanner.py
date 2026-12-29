@@ -72,6 +72,7 @@ class Scanner:
         self.processes = set()
         self.expired = threading.Event()
         self.remaining = 0  # файлов не успели проверить
+        self.checked = self.skipped = 0
 
     def expire(self):
         """Время быстрой проверки вышло: останавливает только поиск вирусов."""
@@ -272,35 +273,43 @@ class Scanner:
         with contextlib.closing(Cache(self.cache_path)) as cache:
             todo = {path: info for path, info in files.items()
                     if not cache.is_clean(path, info, version, self.quick)}
-            known = len(files) - len(todo)
+            known = self.checked = len(files) - len(todo)
+            self.skipped = skipped
             yield from self.clam(todo, cache, version, known, skipped)
 
     def collect(self) -> tuple[dict, int]:
         """({путь: метаданные}, сколько пропущено). По ссылкам и на другие диски не ходит."""
         files, skipped = {}, 0
         limit = QUICK_SIZE if self.quick else FULL_SIZE
+
+        def consider(path):
+            nonlocal skipped
+            try:
+                info = os.lstat(path)
+            except OSError:
+                return
+            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                return
+            if info.st_size > limit or "\n" in path or \
+                    (self.quick and path.lower().endswith(MEDIA) and not is_program(path)):
+                skipped += 1
+            else:
+                files[path] = info
+
         for target in self.targets:
             try:
                 device = os.stat(target).st_dev
             except OSError:
+                continue
+            if not os.path.isdir(target):
+                consider(target)
                 continue
             for root, folders, names in os.walk(target):
                 if self.cancelled.is_set():
                     raise Cancelled
                 folders[:] = [f for f in folders if self.same_device(os.path.join(root, f), device)]
                 for name in names:
-                    path = os.path.join(root, name)
-                    try:
-                        info = os.lstat(path)
-                    except OSError:
-                        continue
-                    if not stat.S_ISREG(info.st_mode) or not info.st_size:
-                        continue
-                    if info.st_size > limit or "\n" in path or \
-                            (self.quick and name.lower().endswith(MEDIA) and not is_program(path)):
-                        skipped += 1
-                    else:
-                        files[path] = info
+                    consider(os.path.join(root, name))
         return files, skipped
 
     @staticmethod
@@ -348,6 +357,7 @@ class Scanner:
                                   f"{100 * done // max(size, 1)}%, прошло "
                                   f"{duration(shown - started)}. {readable(path)}")
         timer.cancel()
+        self.checked += checked
         self.remaining = total - checked - unread if self.expired.is_set() else 0
         if failures:
             yield Finding("warn", f"Вирусы проверены не полностью, ошибка ClamAV: {failures[0]}",
@@ -503,7 +513,7 @@ class Cache:
         self.pending = 0
 
     def open(self, path):
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=60)  # кэш может быть занят второй проверкой
         self.db.execute("CREATE TABLE IF NOT EXISTS clean (path BLOB PRIMARY KEY, meta TEXT, "
                         "version TEXT, quick INTEGER, time REAL)")
         self.db.execute("DELETE FROM clean WHERE time < ?", (time.time() - 30 * 86400,))

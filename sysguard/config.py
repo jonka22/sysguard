@@ -14,6 +14,7 @@ DEFAULTS = {
     "sustain": 10,        # секунд подряд до предупреждения
     "login_limit": 5,     # неудачных входов с одного адреса за минуту
     "notify": True,
+    "guard": True,        # проверять новые файлы в загрузках
     "background": True,   # закрытие окна не останавливает наблюдение
     "watch": ["~/.bashrc", "~/.bash_profile", "~/.profile", "~/.ssh",
               "~/.config/autostart", "~/.config/systemd/user",
