@@ -18,4 +18,16 @@ Icon=security-high
 Categories=System;Monitor;
 Terminal=false
 DESKTOP
+# Модель для 3D-персонажа. Без неё остаются рисованные.
+MODELS="${XDG_DATA_HOME:-$HOME/.local/share}/sysguard/models"
+if [ ! -e "$MODELS/pixiv.vrm" ]; then
+    mkdir -p "$MODELS"
+    if curl -fsSL -o "$MODELS/pixiv.part" https://raw.githubusercontent.com/pixiv/three-vrm/dev/packages/three-vrm/examples/models/VRM1_Constraint_Twist_Sample.vrm \
+        && echo "12c2b97e95e700783a6a550dc0eee2d7880aeedccef9ae67bc4c5a2f0f2631a2  $MODELS/pixiv.part" | sha256sum -c --quiet; then
+        mv "$MODELS/pixiv.part" "$MODELS/pixiv.vrm"
+    else
+        rm -f "$MODELS/pixiv.part"
+        echo "Модель 3D-персонажа не скачалась, это необязательно."
+    fi
+fi
 echo "Готово. Найди SysGuard в меню приложений."

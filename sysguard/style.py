@@ -85,7 +85,10 @@ QPushButton:disabled {{ color: {C.FAINT}; background: {C.HOVER}; }}
 #primary:hover {{ background: {C.BRIGHT}; }}
 #primary:focus {{ border-color: white; }}
 #primary:disabled {{ background: {C.LINE}; color: {C.FAINT}; }}
-#chip {{ background: transparent; border: 1px solid {C.LINE}; border-radius: 15px; padding: 5px 14px; color: {C.MUTED}; }}
+#person {{ background: {C.CARD}; border: 2px solid {C.LINE}; border-radius: 14px; padding: 2px; }}
+#person:hover, #person:focus {{ border-color: {C.EDGE}; }}
+#person:checked {{ background: {C.SELECT}; border-color: {C.ACCENT}; }}
+#chip {{ background: transparent; border: 1px solid {C.LINE}; border-radius: 13px; padding: 5px 14px; color: {C.MUTED}; }}
 #chip:hover, #chip:focus {{ border-color: {C.EDGE}; color: {C.TEXT}; }}
 #chip:checked {{ background: {C.SELECT}; border-color: {C.ACCENT}; color: {C.TEXT}; }}
 QCheckBox {{ spacing: 10px; padding: 3px 0; }}

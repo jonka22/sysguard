@@ -18,6 +18,12 @@ DEFAULTS = {
     "devices": True,      # предлагать проверку флешек
     "history": True,      # вести историю нагрузки
     "theme": "dark",      # dark, light, system
+    "mascot": True,       # персонаж в боковом меню
+    "mascot_motion": True,
+    "mascot_who": "safi",  # готовый персонаж, own (из редактора), image (свои картинки) или vrm (3D)
+    "mascot_model": "",   # файл VRM, пусто: первый из папки моделей
+    "mascot_look": {},    # внешность из редактора
+    "mascot_images": {},  # настроение: путь к картинке
     "schedule": "weekly",  # off, daily, weekly, monthly
     "background": True,   # закрытие окна не останавливает наблюдение
     "watch": ["~/.bashrc", "~/.bash_profile", "~/.profile", "~/.ssh",

@@ -25,6 +25,8 @@ from . import history as past
 from . import network, programs, startup
 from .devices import Watch
 from .guard import DownloadGuard
+from .mascot import Mascot
+from .mascot_editor import MascotDialog
 from .monitor import Event
 from .quarantine import Quarantine, QuarantineError
 from .scanner import digest
@@ -120,7 +122,12 @@ class Window(QMainWindow):
             box.addWidget(label(name, "title"))
             builder(box)
             self.pages.addWidget(page)
-        side.addStretch()
+        self.mascot = Mascot(config)
+        self.mascot.change_asked.connect(self.change_mascot)
+        self.mascot.hide_asked.connect(lambda: self.mascot_box.setChecked(False))
+        side.addWidget(self.mascot, 1000)   # всё свободное место
+        self.mascot.setVisible(config["mascot"])
+        side.addStretch(1)                  # держит кнопки наверху, когда маскот выключен
         leave = QPushButton("  Выйти")
         self.icons.append((leave, "exit"))
         leave.clicked.connect(self.quit)
@@ -150,6 +157,7 @@ class Window(QMainWindow):
 
     def open_page(self, index):
         self.nav.button(index).setChecked(True)
+        self.mascot.wake()
         if index == EVENTS:
             self.show_events()
         elif index == HISTORY:
@@ -895,6 +903,7 @@ class Window(QMainWindow):
         for item, name in self.icons:
             item.setIcon(icon(name))
         self.logo.setPixmap(pixmap("shield", C.ACCENT, 28))
+        self.mascot.restyle()
         self.update_status(force=True)
 
     def changeEvent(self, event):
@@ -921,6 +930,7 @@ class Window(QMainWindow):
         """Карточка состояния, счётчик в меню и последние события."""
         now = time.time()
         groups = logic.attention(self.events, self.state, now)
+        self.mascot.watch(level=groups[0].last.level if groups else "", scanning=self.scan is not None)
         shown = ([g.last.text for g in groups], len(self.events), self.events[-1:], now // 60)
         if shown == self.shown and not force:
             return
@@ -963,6 +973,7 @@ class Window(QMainWindow):
             self.scan.stop()
         if self.disk:
             self.disk.stop()
+        self.mascot.shutdown()
         self.guard.stop()
         self.worker.stop()
 
@@ -973,9 +984,9 @@ class Window(QMainWindow):
         box.addWidget(page, 1)
 
         card = Card("Наблюдение")
-        self.checkbox(card, "Уведомления на рабочий стол", "notify")
-        self.checkbox(card, "Продолжать наблюдение после закрытия окна", "background")
-        self.checkbox(card, "Вести историю нагрузки (30 дней, только на этом компьютере)", "history")
+        self.checkbox(card.box, "Уведомления на рабочий стол", "notify")
+        self.checkbox(card.box, "Продолжать наблюдение после закрытия окна", "background")
+        self.checkbox(card.box, "Вести историю нагрузки (30 дней, только на этом компьютере)", "history")
         self.autostart_box = QCheckBox("Запускать при входе в систему", checked=autostart.enabled())
         self.autostart_box.toggled.connect(self.switch_autostart)
         card.box.addWidget(self.autostart_box)
@@ -984,11 +995,18 @@ class Window(QMainWindow):
         card = Card("Внешний вид")
         self.chooser(card, "Тема", "theme", (("dark", "Тёмная"), ("light", "Светлая"),
                                              ("system", "Как в системе")), self.apply_theme)
+        row = QHBoxLayout()
+        self.mascot_box = self.checkbox(row, "Показывать персонажа в меню", "mascot",
+                                        lambda on: self.mascot.setVisible(on))
+        row.addStretch()
+        row.addWidget(button("Выбрать персонажа…", self.change_mascot))
+        card.box.addLayout(row)
+        self.checkbox(card.box, "Анимация персонажа", "mascot_motion", lambda on: self.mascot.dress(self.config))
         page.box.addWidget(card)
 
         card = Card("Проверка на вирусы")
-        self.checkbox(card, "Проверять новые файлы в загрузках", "guard")
-        self.checkbox(card, "Предлагать проверить подключённую флешку", "devices")
+        self.checkbox(card.box, "Проверять новые файлы в загрузках", "guard")
+        self.checkbox(card.box, "Предлагать проверить подключённую флешку", "devices")
         self.chooser(card, "Быстрая проверка по расписанию", "schedule",
                      (("off", "Выключена"), ("daily", "Каждый день"), ("weekly", "Раз в неделю"),
                       ("monthly", "Раз в месяц")))
@@ -1037,10 +1055,20 @@ class Window(QMainWindow):
         self.save_note = label("Изменения сохраняются сами", "small")
         box.addWidget(self.save_note)
 
-    def checkbox(self, card, title, key):
+    def checkbox(self, box, title, key, after=lambda on: None):
         item = QCheckBox(title, checked=self.config[key])
-        item.toggled.connect(lambda on: self.change(key, on))
-        card.box.addWidget(item)
+        item.toggled.connect(lambda on: (self.change(key, on), after(on)))
+        box.addWidget(item)
+        return item
+
+    def change_mascot(self):
+        dialog = MascotDialog(self.config, self)
+        if dialog.exec() == MascotDialog.Accepted:
+            for key, value in dialog.result_config.items():
+                self.change(key, value)
+            self.mascot.dress(self.config, retry=True)
+            self.mascot_box.setChecked(True)
+        dialog.deleteLater()
 
     def chooser(self, card, title, key, options, after=lambda: None):
         row, group = QHBoxLayout(), QButtonGroup(self)
@@ -1166,6 +1194,7 @@ class Window(QMainWindow):
             ring.set_value(data[key])
         self.chart.push(data["cpu"], data["ram"])
         self.net_chart.push(data["down"], data["up"])
+        self.mascot.watch(cpu=data["cpu"], ram=data["ram"])
         self.check_schedule(data["cpu"])
         self.check_devices()
         self.guard_status.setText("Загрузки: " + self.guard.status)
@@ -1291,6 +1320,7 @@ def already_running(name):
 
 
 def main():
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)  # нужно 3D-персонажу, задаётся только до запуска
     app = QApplication(sys.argv)
     app.setApplicationName("SysGuard")
     app.setDesktopFileName("sysguard")
